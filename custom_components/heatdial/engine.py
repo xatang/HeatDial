@@ -19,10 +19,13 @@ class Tuning:
     deep_cold_minutes: int = 30
     deep_cold_degrees: float = 0.7
     secondary_margin_degrees: float = 0.4
+    rapid_drop_degrees: float = 0.7
+    rapid_drop_margin_degrees: float = 0.8
+    hot_cooling_degrees: float = 0.3
     airing_drop_degrees: float = 0.7
     airing_peer_degrees: float = 0.45
     airing_minutes: int = 45
-    forecast_hours: int = 6
+    forecast_hours: int = 8
     forecast_bias_hours: float = 8.0
     forecast_low_hours: int = 3
     outdoor_cooling_degrees: float = 2.0
@@ -31,6 +34,7 @@ class Tuning:
     rebound_degrees: float = 0.5
     confirmation_minutes: int = 20
     settling_minutes: int = 180
+    dropout_hold_minutes: int = 30
 
 
 # Ranges and increments are shared by the native config flow and the panel.
@@ -39,6 +43,9 @@ TUNING_LIMITS = {
     "deep_cold_minutes": (5, 60, 5),
     "deep_cold_degrees": (0.1, 4, 0.1),
     "secondary_margin_degrees": (0, 2, 0.1),
+    "rapid_drop_degrees": (0, 4, 0.1),
+    "rapid_drop_margin_degrees": (0, 3, 0.1),
+    "hot_cooling_degrees": (0, 3, 0.05),
     "airing_drop_degrees": (0.1, 5, 0.05),
     "airing_peer_degrees": (0.05, 5, 0.05),
     "airing_minutes": (0, 180, 5),
@@ -51,13 +58,14 @@ TUNING_LIMITS = {
     "rebound_degrees": (0, 10, 0.1),
     "confirmation_minutes": (0, 180, 5),
     "settling_minutes": (0, 720, 5),
+    "dropout_hold_minutes": (0, 90, 5),
 }
 
 
 @dataclass(frozen=True)
 class Reading:
     time: float
-    dial: int | None
+    dial: float | None
     outdoor: float | None
     rooms: dict[str, float]
 
@@ -79,6 +87,7 @@ class Settings:
     lower_until: int = 19
     evening_from: int = 20
     evening_until: int = 22
+    dial_step: float = 0.5
     max_dial: int = 3
 
 
@@ -88,6 +97,7 @@ class Weather:
     recent_change: float | None = None
     low: float | None = None
     end: float | None = None
+    provider: float | None = None
 
     @property
     def drop(self) -> float | None:
@@ -115,14 +125,22 @@ class Room:
 class Advice:
     action: str
     reason: str
-    dial: int | None
-    recommended: int | None
+    dial: float | None
+    recommended: float | None
     room: Room | None = None
 
 
+def clean_dial(value: float | None) -> int | float | None:
+    """Format whole dial positions as int and intermediate positions with 2 decimals."""
+    if value is None:
+        return None
+    rounded = round(float(value), 2)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
 def confirm_advice(
-    advice: Advice, pending: tuple[int, float] | None, timestamp: float, tuning: Tuning = Tuning()
-) -> tuple[Advice, tuple[int, float] | None]:
+    advice: Advice, pending: tuple[float, float] | None, timestamp: float, tuning: Tuning = Tuning()
+) -> tuple[Advice, tuple[float, float] | None]:
     """Show a dial change only after a continuously matching recommendation."""
     if advice.action not in {"raise", "lower"} or advice.recommended is None:
         return advice, None
@@ -167,12 +185,53 @@ def read_tuning(config: Mapping[str, object]) -> Tuning:
     return tuning
 
 
-def dial_position(value: object, maximum: int) -> int | None:
-    """Accept an exact position, including integer-valued HA number helpers."""
+def dial_position(value: object, maximum: int) -> float | None:
+    """Accept 0 (off/pilot) and whole or intermediate dial positions up to maximum."""
     parsed = number(value)
-    if parsed is not None and parsed.is_integer() and 1 <= parsed <= maximum:
-        return int(parsed)
+    if parsed is not None and 0 <= parsed <= maximum:
+        return round(parsed, 2)
     return None
+
+
+def dial_step_value(value: object) -> float:
+    """Validate the step size used for dial recommendations."""
+    parsed = number(value)
+    if parsed is None or not 0.1 <= parsed <= 1.0:
+        raise ValueError("Dial step must be between 0.1 and 1")
+    return round(parsed, 2)
+
+
+def step_dial(dial: float, action: str, step: float, maximum: int) -> float | None:
+    """Calculate the next physical dial position, supporting intermediate values."""
+    if action not in {"raise", "lower"}:
+        return round(dial, 2)
+    if action == "raise":
+        if dial >= maximum:
+            return None
+        if dial == 0:
+            return min(float(maximum), 1.0)
+        return min(float(maximum), round(dial + step, 2))
+    # Never automatically advise shutting the boiler completely off to 0 (pilot).
+    if dial <= 1.0:
+        return None
+    return max(1.0, round(dial - step, 2))
+
+
+def scale_temperature(scale: Sequence[float | None], dial: float | None) -> float | None:
+    """Look up or linearly interpolate water temperature for a dial position."""
+    if dial is None or not scale or dial < 1 or dial > len(scale):
+        return None
+    low_index = int(dial) - 1
+    fraction = dial - int(dial)
+    if abs(fraction) < 1e-6:
+        return scale[low_index]
+    high_index = low_index + 1
+    if high_index >= len(scale):
+        return None
+    low_temp, high_temp = scale[low_index], scale[high_index]
+    if low_temp is None or high_temp is None:
+        return None
+    return round(low_temp + (high_temp - low_temp) * fraction, 1)
 
 
 def parse_scale(value: str) -> tuple[float | None, ...]:
@@ -193,9 +252,16 @@ def parse_scale(value: str) -> tuple[float | None, ...]:
     return tuple(scale)
 
 
+def _max_scale_rows(helper_max: object) -> int | None:
+    parsed = number(helper_max)
+    if parsed is not None and parsed.is_integer() and 1 <= parsed <= 24:
+        return int(parsed)
+    return None
+
+
 def resolve_scale(value: str, helper_max: object) -> tuple[float | None, ...]:
     """Use the configured table or create blank rows from the recorded dial helper."""
-    maximum = dial_position(helper_max, 24)
+    maximum = _max_scale_rows(helper_max)
     if not value.strip():
         return (None,) * (maximum or 6)
     scale = parse_scale(value)
@@ -240,7 +306,7 @@ def recorded_readings(
     end: float, step: int, max_age: float, dial_id: str, outdoor_id: str,
     room_ids: Sequence[str], series: dict[str, list[tuple[float, float | None]]],
     maximum: int,
-) -> tuple[list[Reading], tuple[int, float] | None]:
+) -> tuple[list[Reading], tuple[float, float] | None]:
     """Carry recorded states forward onto the controller's sample grid."""
     samples = []
     positions = dict.fromkeys(series, 0)
@@ -318,8 +384,24 @@ def room_signal(history: Sequence[Reading], entity_id: str, tuning: Tuning = Tun
     return Room(entity_id, value, None if reference is None else value - reference, False)
 
 
+def room_deltas(history: Sequence[Reading], entity_ids: Sequence[str]) -> dict[str, float | None]:
+    """Compute 2-hour temperature trends for all tracked rooms."""
+    if not history:
+        return dict.fromkeys(entity_ids)
+    current = history[-1]
+    result: dict[str, float | None] = {}
+    for entity_id in entity_ids:
+        value = current.rooms.get(entity_id)
+        if value is None:
+            result[entity_id] = None
+            continue
+        reference = _reference(history, 2 * HOUR, lambda item, key=entity_id: item.rooms.get(key))
+        result[entity_id] = None if reference is None else value - reference
+    return result
+
+
 def forecast_horizon(now: datetime, settings: Settings, tuning: Tuning = Tuning()) -> float:
-    """Pick the morning deadline in the evening and a six-hour horizon by day."""
+    """Pick the morning deadline in the evening and a daytime forecast horizon."""
     if settings.day_start <= now.hour < settings.evening_from:
         return now.timestamp() + tuning.forecast_hours * HOUR
     morning = now.replace(hour=settings.day_start, minute=0, second=0, microsecond=0)
@@ -336,12 +418,12 @@ def weather_signal(
     current = history[-1]
     outdoor = current.outdoor
     if outdoor is None:
-        return Weather()
+        return Weather(provider=provider_now)
     reference = _reference(history, 4 * HOUR, lambda sample: sample.outdoor)
     change = None if reference is None else outdoor - reference
     points = [point for point in forecast if current.time <= point.time <= horizon]
     if not points or points[0].time > current.time + 90 * MINUTE:
-        return Weather(outdoor, change)
+        return Weather(outdoor, change, provider=provider_now)
     offset = outdoor - (points[0].temperature if provider_now is None else provider_now)
     adjusted = []
     for point in points:
@@ -353,13 +435,13 @@ def weather_signal(
         adjusted.append(Point(point.time, point.temperature + correction))
     window = tuning.forecast_low_hours
     if len(adjusted) < window:
-        return Weather(outdoor, change)
+        return Weather(outdoor, change, provider=provider_now)
     low = min(
         sum(point.temperature for point in adjusted[i:i + window]) / window
         for i in range(len(adjusted) - window + 1)
     )
     end = adjusted[-1].temperature if horizon - adjusted[-1].time <= 90 * MINUTE else None
-    return Weather(outdoor, change, low, end)
+    return Weather(outdoor, change, low, end, provider_now)
 
 
 def decide(
@@ -373,7 +455,7 @@ def decide(
     weights: Mapping[str, float] | None = None,
     tuning: Tuning = Tuning(),
 ) -> Advice:
-    """Recommend holding or a single physical step, with a stable reason code."""
+    """Recommend holding or a single dial step, with a stable reason code."""
     current = history[-1]
     weights = weights or {key: 1.0 for key in primary_ids} | {key: 0.5 for key in secondary_ids}
     dial = current.dial
@@ -383,8 +465,8 @@ def decide(
         return Advice("wait", "room_unavailable", dial, None)
 
     def advice(action: str, reason: str, room: Room | None = None) -> Advice:
-        recommendation = dial + {"raise": 1, "lower": -1}.get(action, 0)
-        if not 1 <= recommendation <= settings.max_dial:
+        recommendation = step_dial(dial, action, settings.dial_step, settings.max_dial)
+        if recommendation is None:
             return Advice("hold", "dial_limit", dial, dial, room)
         return Advice(action, reason, dial, recommendation, room)
 
@@ -425,6 +507,23 @@ def decide(
         if warmest.temperature >= upper:
             return advice("hold", "room_conflict", cold)
         return advice("raise", "room_cold", cold)
+
+    if dial == 0:
+        return advice("hold", "boiler_off")
+
+    if daytime and tuning.rapid_drop_degrees > 0 and warmest.temperature < upper - 0.3:
+        cool_outside = weather.outdoor is None or weather.outdoor < 12.0
+        if cool_outside:
+            falling = [
+                room for room in primary
+                if room.delta is not None
+                and room.delta <= -tuning.rapid_drop_degrees
+                and room.temperature <= lower + tuning.rapid_drop_margin_degrees
+            ]
+            if falling:
+                fastest = min(falling, key=lambda room: room.delta or 0)
+                return advice("raise", "room_cooling", fastest)
+
     if daytime and warmest.temperature < upper - 0.5:
         for room in sorted(secondary, key=lambda item: -weights[item.entity_id]):
             weight = weights[room.entity_id]
@@ -459,7 +558,14 @@ def decide(
         enough_heat = all(current.rooms.get(key, -100) >= floor for key, floor in floors.items())
         cooling_risk = weather.outdoor is None or observed_cooling or forecast_cooling
         if enough_heat and not cooling_risk and not any(room.airing for room in secondary):
-            if _held(history, HOUR, lambda item: item.rooms.get(warmest.entity_id, -100) >= upper):
+            already_cooling = (
+                tuning.hot_cooling_degrees > 0
+                and warmest.delta is not None
+                and warmest.delta <= -tuning.hot_cooling_degrees
+            )
+            if not already_cooling and _held(
+                history, HOUR, lambda item: item.rooms.get(warmest.entity_id, -100) >= upper
+            ):
                 return advice("lower", "room_hot", warmest)
             buffers = {**floors, **{key: settings.day_min + 1.0 for key in primary_ids}}
             warming = weather.recent_change is not None and weather.recent_change >= 1.5

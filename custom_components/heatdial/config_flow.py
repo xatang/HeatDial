@@ -10,10 +10,16 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
-from .const import CONF_DIAL, CONF_DIAL_SCALE, CONF_OUTDOOR, CONF_PRIMARY, CONF_ROOM_WEIGHTS, CONF_SECONDARY, CONF_SHADOW, CONF_WEATHER, DOMAIN
-from .engine import TUNING_LIMITS, Settings, Tuning, dial_position, number, parse_scale, read_tuning, room_weights
+from .const import (
+    BUILTIN_DIAL_ENTITY_ID, CONF_DIAL, CONF_DIAL_SCALE, CONF_DIAL_STEP, CONF_OUTDOOR,
+    CONF_PRIMARY, CONF_ROOM_WEIGHTS, CONF_SECONDARY, CONF_SHADOW, CONF_WEATHER, DOMAIN,
+)
+from .engine import (
+    TUNING_LIMITS, Settings, Tuning, dial_step_value, number, parse_scale, read_tuning,
+    room_groups, room_weights,
+)
 
-_DEFAULTS = {**asdict(Settings()), **asdict(Tuning()), CONF_SECONDARY: [], CONF_SHADOW: True}
+_DEFAULTS = {**asdict(Settings()), **asdict(Tuning()), CONF_DIAL: "", CONF_SECONDARY: [], CONF_SHADOW: True}
 _DEFAULTS.pop("max_dial")
 _TEMP = {"domain": "sensor", "device_class": "temperature"}
 
@@ -21,7 +27,7 @@ _TEMP = {"domain": "sensor", "device_class": "temperature"}
 def _schema(current: Mapping[str, Any]) -> probatio.Schema:
     schema = {}
     for key, select, required in (
-        (CONF_DIAL, selector.EntitySelector({"domain": ["input_number", "number", "sensor"]}), True),
+        (CONF_DIAL, selector.EntitySelector({"domain": ["input_number", "number", "sensor"]}), False),
         (CONF_OUTDOOR, selector.EntitySelector({"filter": [_TEMP]}), True),
         (CONF_WEATHER, selector.EntitySelector({"domain": "weather"}), False),
         (CONF_PRIMARY, selector.EntitySelector({"filter": [_TEMP], "multiple": True}), True),
@@ -31,7 +37,8 @@ def _schema(current: Mapping[str, Any]) -> probatio.Schema:
         (CONF_ROOM_WEIGHTS, selector.TextSelector(), False),
     ):
         marker = probatio.Required if required else probatio.Optional
-        options = {"description": {"suggested_value": current[key]}} if current.get(key) is not None else {}
+        suggested = current.get(key)
+        options = {"description": {"suggested_value": suggested}} if suggested not in (None, "") else {}
         schema[marker(key, **options)] = select
 
     for key, default in asdict(Settings()).items():
@@ -39,6 +46,8 @@ def _schema(current: Mapping[str, Any]) -> probatio.Schema:
             continue
         if key in ("day_min", "day_max", "night_min"):
             minimum, maximum, step = 10, 35, 0.5
+        elif key == CONF_DIAL_STEP:
+            minimum, maximum, step = 0.1, 1.0, 0.05
         else:
             minimum, maximum, step = 0, 24, 1
         schema[probatio.Required(key, default=current.get(key, default))] = selector.NumberSelector(
@@ -52,14 +61,23 @@ def _schema(current: Mapping[str, Any]) -> probatio.Schema:
 
 
 def _normalize(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict, str | None]:
-    normalized = {CONF_WEATHER: None, CONF_SECONDARY: [], CONF_DIAL_SCALE: "", CONF_ROOM_WEIGHTS: "", **data}
+    normalized = {
+        CONF_DIAL: "", CONF_WEATHER: None, CONF_PRIMARY: [], CONF_SECONDARY: [],
+        CONF_DIAL_SCALE: "", CONF_ROOM_WEIGHTS: "", **data,
+    }
+    raw_dial = (normalized.get(CONF_DIAL) or "").strip()
+    normalized[CONF_DIAL] = "" if raw_dial in ("", BUILTIN_DIAL_ENTITY_ID) else raw_dial
     defaults = asdict(Settings())
     defaults.pop("max_dial")
     for key, default in defaults.items():
-        value = number(data[key])
+        value = number(normalized.get(key, default))
         if value is None or (isinstance(default, int) and not value.is_integer()):
             return normalized, "invalid_number"
         normalized[key] = type(default)(value)
+    try:
+        normalized[CONF_DIAL_STEP] = dial_step_value(normalized[CONF_DIAL_STEP])
+    except ValueError:
+        return normalized, "invalid_number"
     settings = Settings(**{key: normalized[key] for key in defaults})
     if not (
         0 <= settings.day_start <= settings.lower_from < settings.lower_until
@@ -70,15 +88,22 @@ def _normalize(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict, str | N
     if settings.night_min > settings.day_min or settings.day_max - settings.day_min < 1:
         return normalized, "invalid_range"
     inputs = [
-        normalized[CONF_DIAL], normalized[CONF_OUTDOOR],
+        normalized[CONF_OUTDOOR],
         *normalized[CONF_PRIMARY], *normalized[CONF_SECONDARY],
     ]
+    if normalized[CONF_DIAL]:
+        inputs.append(normalized[CONF_DIAL])
     if len(set(inputs)) != len(inputs):
         return normalized, "duplicate_sensor"
     try:
-        room_weights(normalized[CONF_ROOM_WEIGHTS], normalized[CONF_PRIMARY], normalized[CONF_SECONDARY])
+        weights = room_weights(
+            normalized[CONF_ROOM_WEIGHTS], normalized[CONF_PRIMARY], normalized[CONF_SECONDARY]
+        )
     except ValueError:
         return normalized, "invalid_room_weights"
+    primary, _ = room_groups(weights)
+    normalized[CONF_PRIMARY] = list(primary)
+    normalized[CONF_SECONDARY] = [key for key in weights if key not in primary]
     try:
         normalized.update(asdict(read_tuning(normalized)))
     except ValueError:
@@ -89,10 +114,16 @@ def _normalize(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict, str | N
             rows = parse_scale(scale)
         except ValueError:
             return normalized, "invalid_scale"
-        helper = hass.states.get(normalized[CONF_DIAL])
-        maximum = dial_position(helper.attributes.get("max"), 24) if helper else None
-        if maximum is not None and len(rows) > maximum:
-            return normalized, "scale_exceeds_helper"
+        if normalized[CONF_DIAL]:
+            helper = hass.states.get(normalized[CONF_DIAL])
+            helper_max = number(helper.attributes.get("max")) if helper else None
+            if (
+                helper_max is not None
+                and helper_max.is_integer()
+                and 1 <= helper_max <= 24
+                and len(rows) > int(helper_max)
+            ):
+                return normalized, "scale_exceeds_helper"
     return normalized, None
 
 

@@ -2,19 +2,20 @@
 
 from homeassistant.components.frontend import async_remove_panel
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
-from .const import CONF_DIAL, DOMAIN
+from .const import CONF_OUTDOOR, DOMAIN
 from .coordinator import HeatDialCoordinator
 from .panel import PANEL_PATH, async_register_assets, async_register_heatdial_panel
 
 type HeatDialEntry = ConfigEntry[HeatDialCoordinator]
 
-PLATFORMS = (Platform.SENSOR, Platform.EVENT)
+PLATFORMS = (Platform.NUMBER, Platform.SENSOR, Platform.EVENT)
+_UNAVAILABLE = {STATE_UNAVAILABLE, STATE_UNKNOWN}
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -37,9 +38,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatDialEntry) -> bool:
         if new is None or old is None or new.state != old.state:
             entry.async_create_task(hass, coordinator.async_refresh(), "Observe boiler dial")
 
+    if not coordinator.uses_builtin_dial:
+        entry.async_on_unload(
+            async_track_state_change_event(hass, coordinator.dial_entity_id, dial_changed)
+        )
+
+    watched_sensors = [*coordinator.primary, coordinator.config[CONF_OUTDOOR]]
+
+    @callback
+    def sensor_recovered(event: Event[EventStateChangedData]) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        if new is None or new.state in _UNAVAILABLE:
+            return
+        was_missing = old is None or old.state in _UNAVAILABLE
+        waiting = coordinator.data is None or coordinator.data.advice.action == "wait"
+        if was_missing or waiting:
+            entry.async_create_task(hass, coordinator.async_refresh(), "Observe sensor recovery")
+
     entry.async_on_unload(
-        async_track_state_change_event(hass, coordinator.config[CONF_DIAL], dial_changed)
+        async_track_state_change_event(hass, watched_sensors, sensor_recovered)
     )
+
+    if not hass.is_running:
+        @callback
+        def on_started(_event: Event) -> None:
+            entry.async_create_task(hass, coordinator.async_refresh(), "Refresh after HA start")
+
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, on_started))
+
     return True
 
 

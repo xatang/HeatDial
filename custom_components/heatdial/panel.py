@@ -10,8 +10,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.loader import async_get_integration
 
-from .const import CONF_DIAL, CONF_OUTDOOR, CONF_WEATHER, DOMAIN
-from .engine import TUNING_LIMITS
+from .const import BUILTIN_DIAL_ENTITY_ID, CONF_DIAL, CONF_OUTDOOR, CONF_WEATHER, DOMAIN
+from .engine import TUNING_LIMITS, Tuning
 
 if TYPE_CHECKING:
     from . import HeatDialEntry
@@ -35,22 +35,32 @@ async def async_register_heatdial_panel(hass: HomeAssistant, entry: "HeatDialEnt
     coordinator = entry.runtime_data
     registry = er.async_get(hass)
     integration = await async_get_integration(hass, DOMAIN)
+    builtin_dial = registry.async_get_entity_id("number", DOMAIN, f"{entry.entry_id}_dial") or BUILTIN_DIAL_ENTITY_ID
+    dial_entity = builtin_dial if coordinator.uses_builtin_dial else coordinator.dial_entity_id
     config = {
         "entry_id": entry.entry_id,
         "settings": asdict(coordinator.settings),
         "tuning": asdict(coordinator.tuning),
+        "tuning_defaults": asdict(Tuning()),
         "tuning_limits": TUNING_LIMITS,
         "dial_scale": list(coordinator.scale),
         "shadow_mode": coordinator.shadow,
-        "dial": coordinator.config[CONF_DIAL],
+        "uses_builtin_dial": coordinator.uses_builtin_dial,
+        "configured_dial": coordinator.config.get(CONF_DIAL) or "",
+        "builtin_dial_entity": builtin_dial,
+        "dial": dial_entity,
+        "dial_writable": coordinator.uses_builtin_dial or dial_entity.startswith(("input_number.", "number.")),
         "outdoor": coordinator.config[CONF_OUTDOOR],
         "weather": coordinator.config.get(CONF_WEATHER),
         "primary_rooms": list(coordinator.primary),
         "secondary_rooms": list(coordinator.secondary),
         "room_weights": coordinator.weights,
         "entities": {
-            key: registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{key}")
-            for key in ("recommendation", "reason", "recommended_dial")
+            "dial": builtin_dial,
+            **{
+                key: registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{key}")
+                for key in ("recommendation", "reason", "recommended_dial")
+            },
         },
     }
     await async_register_panel(

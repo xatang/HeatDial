@@ -9,18 +9,21 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_DIAL, CONF_DIAL_SCALE, CONF_OUTDOOR, CONF_PRIMARY, CONF_ROOM_WEIGHTS, CONF_SECONDARY, CONF_SHADOW, CONF_WEATHER,
-    DOMAIN, FORECAST_INTERVAL, FORECAST_MAX_AGE, SENSOR_MAX_AGE, UPDATE_INTERVAL,
+    BUILTIN_DIAL_ENTITY_ID, CONF_DIAL, CONF_DIAL_SCALE, CONF_OUTDOOR, CONF_PRIMARY,
+    CONF_ROOM_WEIGHTS, CONF_SECONDARY, CONF_SHADOW, CONF_WEATHER, DOMAIN,
+    FORECAST_INTERVAL, FORECAST_MAX_AGE, SENSOR_MAX_AGE, UPDATE_INTERVAL,
 )
 from .engine import (
-    HOUR, MINUTE, HISTORY_SECONDS, MAX_GAP, Advice, Point, Reading, Settings, Weather,
-    confirm_advice, continuous, decide, dial_position, forecast_horizon, number,
-    read_tuning, recorded_readings, resolve_scale, room_groups, room_weights, weather_signal,
+    HOUR, HISTORY_SECONDS, MAX_GAP, MINUTE, Advice, Point, Reading, Settings, Weather,
+    clean_dial, confirm_advice, continuous, decide, dial_position, forecast_horizon,
+    number, read_tuning, recorded_readings, resolve_scale, room_deltas, room_groups,
+    room_weights, weather_signal,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,8 +48,11 @@ class Snapshot:
     advice: Advice
     weather: Weather
     rooms: dict[str, float | None]
+    room_deltas: dict[str, float | None]
     shadow: bool
     notice: float | None
+    shadow_notice: bool = False
+    settling_until: float | None = None
 
 
 class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
@@ -58,7 +64,10 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
         )
         self.config = {**entry.data, **entry.options}
         self.tuning = read_tuning(self.config)
-        helper = hass.states.get(self.config[CONF_DIAL])
+        configured_dial = (self.config.get(CONF_DIAL) or "").strip()
+        self.uses_builtin_dial = configured_dial in ("", BUILTIN_DIAL_ENTITY_ID)
+        self.dial_entity_id = BUILTIN_DIAL_ENTITY_ID if self.uses_builtin_dial else configured_dial
+        helper = None if self.uses_builtin_dial else hass.states.get(self.dial_entity_id)
         self.scale = resolve_scale(
             self.config.get(CONF_DIAL_SCALE, ""), helper.attributes.get("max") if helper else None
         )
@@ -68,31 +77,97 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
         }, max_dial=len(self.scale))
         self.weights = room_weights(
             self.config.get(CONF_ROOM_WEIGHTS, ""),
-            self.config[CONF_PRIMARY], self.config.get(CONF_SECONDARY, ()),
+            self.config.get(CONF_PRIMARY, ()), self.config.get(CONF_SECONDARY, ()),
         )
         self.primary, self.secondary = room_groups(self.weights)
         self.shadow = self.config.get(CONF_SHADOW, True)
+        self.device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="HeatDial",
+            manufacturer="HeatDial",
+            entry_type=DeviceEntryType.SERVICE,
+        )
         self._store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
         self._history: list[Reading] = []
         self._history_seeded = False
-        self._last_dial: int | None = None
+        self._builtin_dial: float | None = None
+        self._last_dial: float | None = None
         self._last_dial_change: float | None = None
+        self._last_valid: dict[str, tuple[float, float]] = {}
         self._notified: dict[str, float] = {}
         self._last_notice: float | None = None
-        self._pending: tuple[int, float] | None = None
+        self._pending: tuple[float, float] | None = None
         self._forecast: list[Point] = []
         self._forecast_attempt: datetime | None = None
         self._forecast_time: datetime | None = None
         self._update_lock = asyncio.Lock()
 
+    @property
+    def builtin_dial(self) -> float | None:
+        """Current value stored for the built-in dial control."""
+        return self._builtin_dial
+
+    async def async_initialize_builtin_dial(self, restored: float | None) -> None:
+        """Initialize the built-in dial from RestoreNumber or default to 1."""
+        candidate = dial_position(restored, self.settings.max_dial)
+        if candidate is None:
+            candidate = dial_position(self._last_dial, self.settings.max_dial)
+        if candidate is None:
+            candidate = 1.0
+        self._builtin_dial = candidate
+        if self._last_dial is None:
+            self._last_dial = candidate
+        await self.async_refresh()
+
+    async def async_set_dial(self, value: float) -> None:
+        """Record a new boiler dial position from the built-in control or UI."""
+        parsed = dial_position(value, self.settings.max_dial)
+        if parsed is None:
+            raise HomeAssistantError(f"Dial value {value} is outside 0..{self.settings.max_dial}")
+        if not self.uses_builtin_dial:
+            domain = self.dial_entity_id.split(".", 1)[0]
+            if domain in {"input_number", "number"}:
+                await self.hass.services.async_call(
+                    domain, "set_value", {"entity_id": self.dial_entity_id, "value": parsed},
+                    blocking=True,
+                )
+                return
+            raise HomeAssistantError(f"Dial source {self.dial_entity_id} is read-only")
+        now = dt_util.utcnow().timestamp()
+        changed = parsed != self._builtin_dial
+        self._builtin_dial = parsed
+        if changed:
+            if self._last_dial is not None:
+                self._notified.clear()
+                self._last_notice = None
+                self._pending = None
+            self._last_dial = parsed
+            self._last_dial_change = now
+            self._store.async_delay_save(self._stored_data, 5)
+        await self.async_refresh()
+
     async def _async_setup(self) -> None:
         data = await self._store.async_load() or {}
+        stored_builtin = dial_position(data.get("builtin_dial"), self.settings.max_dial)
+        stored_last = dial_position(data.get("last_dial"), self.settings.max_dial)
+        if self.uses_builtin_dial:
+            self._builtin_dial = stored_builtin if stored_builtin is not None else stored_last
         if data.get("sources") == self._sources():
             self._history = [Reading(**item) for item in data.get("history", [])]
-            self._last_dial = data.get("last_dial")
+            self._last_dial = stored_last
             self._last_dial_change = data.get("last_dial_change")
             self._notified = data.get("notified", {})
             self._last_notice = data.get("last_notice")
+            if self._history:
+                latest = self._history[-1]
+                if latest.outdoor is not None:
+                    self._last_valid[self.config[CONF_OUTDOOR]] = (latest.time, latest.outdoor)
+                for room_id, temp in latest.rooms.items():
+                    self._last_valid[room_id] = (latest.time, temp)
+        elif self.uses_builtin_dial and self._builtin_dial is not None:
+            # Preserve the last known dial position when migrating to the built-in dial.
+            self._last_dial = self._builtin_dial
+            self._last_dial_change = data.get("last_dial_change")
 
     async def _async_seed_history(self) -> None:
         """Fill the initial trend window from the existing HA recorder."""
@@ -102,7 +177,7 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
 
         now = dt_util.utcnow()
         start = now - timedelta(seconds=HISTORY_SECONDS) - SENSOR_MAX_AGE
-        dial_id = self.config[CONF_DIAL]
+        dial_id = self.dial_entity_id
         outdoor_id = self.config[CONF_OUTDOOR]
         room_ids = (*self.primary, *self.secondary)
         archive = partial(
@@ -128,6 +203,24 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
                 else:
                     value = celsius(state.state, state.attributes.get("unit_of_measurement"))
                 series[key].append((timestamp, value))
+            if key != dial_id and series[key]:
+                live = self.hass.states.get(key)
+                if live is not None and now - live.last_reported <= SENSOR_MAX_AGE:
+                    live_val = celsius(live.state, live.attributes.get("unit_of_measurement"))
+                    last_ts, last_val = series[key][-1]
+                    if (
+                        live_val is not None
+                        and last_val is not None
+                        and abs(live_val - last_val) < 0.05
+                        and now.timestamp() - last_ts > SENSOR_MAX_AGE.total_seconds()
+                    ):
+                        # Sensor stayed alive at a constant value without a Recorder state change.
+                        step_s = int(SENSOR_MAX_AGE.total_seconds() / 2)
+                        fill = last_ts + step_s
+                        while fill < now.timestamp():
+                            series[key].append((fill, last_val))
+                            fill += step_s
+
         seeded, archived_dial = recorded_readings(
             now.timestamp(), int(UPDATE_INTERVAL.total_seconds()), SENSOR_MAX_AGE.total_seconds(),
             dial_id, outdoor_id, room_ids, series, self.settings.max_dial,
@@ -145,14 +238,17 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
             self._last_dial_change is None or archived_dial[1] > self._last_dial_change
         ):
             self._last_dial, self._last_dial_change = archived_dial
+            if self.uses_builtin_dial and self._builtin_dial is None:
+                self._builtin_dial = archived_dial[0]
 
     def _sources(self) -> list:
-        return [self.config[CONF_DIAL], self.config[CONF_OUTDOOR], list(self.primary), list(self.secondary)]
+        return [self.dial_entity_id, self.config[CONF_OUTDOOR], list(self.primary), list(self.secondary)]
 
     def _stored_data(self) -> dict:
         return {
             "sources": self._sources(),
             "history": [asdict(item) for item in self._history],
+            "builtin_dial": self._builtin_dial,
             "last_dial": self._last_dial,
             "last_dial_change": self._last_dial_change,
             "notified": self._notified,
@@ -165,9 +261,16 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
 
     def _temperature(self, entity_id: str, now: datetime) -> float | None:
         state = self.hass.states.get(entity_id)
-        if state is None or now - state.last_reported > SENSOR_MAX_AGE:
-            return None
-        return celsius(state.state, state.attributes.get("unit_of_measurement"))
+        if state is not None and now - state.last_reported <= SENSOR_MAX_AGE:
+            value = celsius(state.state, state.attributes.get("unit_of_measurement"))
+            if value is not None:
+                self._last_valid[entity_id] = (now.timestamp(), value)
+                return value
+        hold = self.tuning.dropout_hold_minutes * MINUTE
+        if hold > 0 and (cached := self._last_valid.get(entity_id)) is not None:
+            if now.timestamp() - cached[0] <= hold:
+                return cached[1]
+        return None
 
     async def _async_forecast(self, now: datetime) -> tuple[list[Point], float | None]:
         entity_id = self.config.get(CONF_WEATHER)
@@ -196,25 +299,44 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
                     self._forecast = [Point(t, points[t]) for t in sorted(points)]
                     self._forecast_time = now
         if self._forecast_time is None or now - self._forecast_time > FORECAST_MAX_AGE:
-            return [], None
+            return [], provider_now
         return self._forecast, provider_now
 
-    def _notice(self, advice: Advice, now: datetime) -> float | None:
+    def _notice(self, advice: Advice, now: datetime) -> tuple[float | None, bool]:
         if advice.action not in {"raise", "lower"} or not (
             self.settings.day_start <= now.hour < self.settings.evening_until
         ):
-            return None
-        key = f"{advice.dial}:{advice.recommended}"
+            return None, False
+        key = f"{clean_dial(advice.dial)}:{clean_dial(advice.recommended)}"
         current = now.timestamp()
-        if self.shadow or self.data is None:
-            return None
+        if self.data is None:
+            return None, False
         if current - self._notified.get(key, 0) < 8 * HOUR:
-            return None
+            return None, False
         if self._last_notice is not None and current - self._last_notice < 3 * HOUR:
-            return None
+            return None, False
+        if self.shadow:
+            return None, True
         self._notified[key] = current
         self._last_notice = current
-        return current
+        return current, False
+
+    def _read_dial(self, timestamp: float) -> float | None:
+        if self.uses_builtin_dial:
+            return dial_position(self._builtin_dial, self.settings.max_dial)
+        dial_state = self.hass.states.get(self.dial_entity_id)
+        dial = dial_position(dial_state.state if dial_state else None, self.settings.max_dial)
+        if dial is not None and dial != self._last_dial:
+            observed_change = min(timestamp, dial_state.last_changed.timestamp())
+            if self._last_dial is not None:
+                if self._history:
+                    observed_change = max(observed_change, self._history[-1].time)
+                self._notified.clear()
+                self._last_notice = None
+                self._pending = None
+            self._last_dial = dial
+            self._last_dial_change = observed_change
+        return dial
 
     async def _async_update_data(self) -> Snapshot:
         async with self._update_lock:
@@ -230,17 +352,7 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
             utc = dt_util.utcnow()
         now = dt_util.as_local(utc)
         timestamp = now.timestamp()
-        dial_state = self.hass.states.get(self.config[CONF_DIAL])
-        dial = dial_position(dial_state.state if dial_state else None, self.settings.max_dial)
-        if dial is not None and dial != self._last_dial:
-            observed_change = min(timestamp, dial_state.last_changed.timestamp())
-            if self._last_dial is not None:
-                if self._history:
-                    observed_change = max(observed_change, self._history[-1].time)
-                self._notified.clear()
-                self._pending = None
-            self._last_dial = dial
-            self._last_dial_change = observed_change
+        dial = self._read_dial(timestamp)
 
         outdoor = self._temperature(self.config[CONF_OUTDOOR], utc)
         current = Reading(timestamp, dial, outdoor, {
@@ -268,6 +380,10 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
             self._last_dial_change, self.weights, self.tuning,
         )
         advice, self._pending = confirm_advice(advice, self._pending, timestamp, self.tuning)
-        notice = self._notice(advice, now)
+        notice, shadow_notice = self._notice(advice, now)
+        deltas = room_deltas(history, (*self.primary, *self.secondary))
+        settling_until = None
+        if advice.reason == "settling" and self._last_dial_change is not None:
+            settling_until = self._last_dial_change + self.tuning.settling_minutes * MINUTE
         self._store.async_delay_save(self._stored_data, 10)
-        return Snapshot(advice, weather, rooms, self.shadow, notice)
+        return Snapshot(advice, weather, rooms, deltas, self.shadow, notice, shadow_notice, settling_until)

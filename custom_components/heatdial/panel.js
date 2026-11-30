@@ -1,5 +1,5 @@
-import { styles } from "./panel-style.js";
-import { text } from "./panel-text.js";
+import { styles } from "./panel-style.js?v=0.4.0";
+import { text } from "./panel-text.js?v=0.4.0";
 
 const INTEGRATION = "/config/integrations/integration/heatdial";
 const OPTIONS = "config/config_entries/options/flow";
@@ -8,18 +8,22 @@ const MAX_ROOM_AGE = 90 * 60000;
 const HISTORY_HOURS = [24, 72, 168];
 const COMFORT_FIELDS = ["day_min", "day_max", "night_min"];
 const SCHEDULE_FIELDS = ["day_start", "day_end", "lower_from", "lower_until", "evening_from", "evening_until"];
-const FIELDS = [
-  ...COMFORT_FIELDS, ...SCHEDULE_FIELDS,
-];
+const FIELDS = [...COMFORT_FIELDS, ...SCHEDULE_FIELDS, "dial_step"];
+const DIAL_STEP_PRESETS = [0.25, 0.5, 1];
 const TUNING_GROUPS = {
-  tuningRoom: ["cold_minutes", "deep_cold_minutes", "deep_cold_degrees", "secondary_margin_degrees"],
+  tuningRoom: [
+    "cold_minutes", "deep_cold_minutes", "deep_cold_degrees", "secondary_margin_degrees",
+    "rapid_drop_degrees", "rapid_drop_margin_degrees", "hot_cooling_degrees",
+  ],
   tuningAiring: ["airing_drop_degrees", "airing_peer_degrees", "airing_minutes"],
-  tuningWeather: ["forecast_hours", "forecast_bias_hours", "forecast_low_hours", "outdoor_cooling_degrees",
-    "strong_cooling_degrees", "evening_room_drop_degrees", "rebound_degrees"],
-  tuningTiming: ["confirmation_minutes", "settling_minutes"],
+  tuningWeather: [
+    "forecast_hours", "forecast_bias_hours", "forecast_low_hours", "outdoor_cooling_degrees",
+    "strong_cooling_degrees", "evening_room_drop_degrees", "rebound_degrees",
+  ],
+  tuningTiming: ["confirmation_minutes", "settling_minutes", "dropout_hold_minutes"],
 };
-const CHART_COLORS = ["--primary-color", "--warning-color", "--success-color", "--info-color",
-  "--accent-color"];
+const CHART_COLORS = ["--primary-color", "--warning-color", "--success-color", "--info-color", "--accent-color"];
+const KNOB_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="7" x2="12" y2="12"/></svg>`;
 
 function escape(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -28,7 +32,9 @@ function escape(value) {
 }
 
 function numeric(value) {
-  return value != null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : null;
+  if (value == null || value === "") return null;
+  const normalized = typeof value === "string" ? value.trim().replace(",", ".") : value;
+  return normalized !== "" && Number.isFinite(Number(normalized)) ? Number(normalized) : null;
 }
 
 function toCelsius(value, unit) {
@@ -36,6 +42,19 @@ function toCelsius(value, unit) {
   if (unit === "°F") return (value - 32) * 5 / 9;
   if (unit === "K") return value - 273.15;
   return value;
+}
+
+function interpolateWater(scale, dial) {
+  if (dial == null || !Array.isArray(scale) || dial < 1 || dial > scale.length) return null;
+  const lowIndex = Math.floor(dial) - 1;
+  const frac = dial - Math.floor(dial);
+  if (Math.abs(frac) < 1e-6) return scale[lowIndex] ?? null;
+  const highIndex = lowIndex + 1;
+  if (highIndex >= scale.length) return null;
+  const low = scale[lowIndex];
+  const high = scale[highIndex];
+  if (low == null || high == null) return null;
+  return Math.round((low + (high - low) * frac) * 10) / 10;
 }
 
 class HeatDialPanel extends HTMLElement {
@@ -46,6 +65,7 @@ class HeatDialPanel extends HTMLElement {
   #history = null;
   #plots = [];
   #request = 0;
+  #dialBusy = false;
 
   constructor() {
     super();
@@ -86,8 +106,16 @@ class HeatDialPanel extends HTMLElement {
     return this.#hass.states[this.#config.entities.recommendation];
   }
 
+  get #dialState() {
+    return this.#hass.states[this.#config.dial];
+  }
+
+  #num(value, maxDigits = 2) {
+    return value == null ? "—" : new Intl.NumberFormat(this.#locale, { maximumFractionDigits: maxDigits }).format(value);
+  }
+
   #temp(value) {
-    return value == null ? "—" : `${new Intl.NumberFormat(this.#locale, { maximumFractionDigits: 1 }).format(value)} °C`;
+    return value == null ? "—" : `${this.#num(value, 1)} °C`;
   }
 
   #name(id) {
@@ -113,12 +141,14 @@ class HeatDialPanel extends HTMLElement {
   #update() {
     if (!this.isConnected || !this.#config || !this.#hass) return;
     const current = this.#state;
+    const dialState = this.#dialState;
     const roomStates = Object.keys(this.#config.room_weights).map((key) => this.#hass.states[key]);
-    const signature = [this.#locale, current, this.#config, this.#isDay(), ...roomStates];
+    const signature = [this.#locale, current, dialState, this.#config, this.#isDay(), ...roomStates];
     const old = this.#signature;
-    const rebuild = !old || signature[0] !== old[0] || signature[2] !== old[2];
+    const rebuild = !old || signature[0] !== old[0] || signature[3] !== old[3];
     if (rebuild) this.#renderFrame();
-    if (rebuild || (this.#tab === "overview" && signature.some((value, index) => value !== old[index]))) {
+    const editingDial = this.shadowRoot.activeElement?.matches?.("[data-dial-input]");
+    if (rebuild || (this.#tab === "overview" && !editingDial && signature.some((value, index) => value !== old[index]))) {
       this.#renderTab();
     }
     if (this.#tab === "settings") this.#updateDialPreview();
@@ -129,7 +159,10 @@ class HeatDialPanel extends HTMLElement {
     const t = this.#t;
     this.shadowRoot.innerHTML = `<style>${styles}</style>
       <main class="wrap">
-        <header><h1>HeatDial</h1><a href="${INTEGRATION}">${t.back}</a></header>
+        <header>
+          <div class="brand"><span class="brand-icon" aria-hidden="true">${KNOB_SVG}</span><h1>HeatDial</h1></div>
+          <a href="${INTEGRATION}">${t.back}</a>
+        </header>
         <nav aria-label="HeatDial">${["overview", "history", "settings"].map((key) =>
           `<button data-tab="${key}" type="button" aria-pressed="${this.#tab === key}">${t[key]}</button>`
         ).join("")}</nav>
@@ -160,17 +193,35 @@ class HeatDialPanel extends HTMLElement {
     const state = this.#state;
     const attrs = state?.attributes ?? {};
     const rec = numeric(attrs.recommended_dial);
-    const current = numeric(attrs.current_dial);
-    const flow = (dial) => {
-      const value = config.dial_scale?.[dial - 1];
-      return value == null ? "" : `<small>≈ ${this.#temp(value)}</small>`;
-    };
+    const liveDial = numeric(this.#dialState?.state);
+    const current = liveDial ?? numeric(attrs.current_dial);
+    const maxDial = config.settings.max_dial ?? config.dial_scale?.length ?? 6;
+    const dialStep = config.settings.dial_step ?? 0.5;
     const action = rec != null && ["hold", "raise", "lower"].includes(state?.state) ? state.state : "wait";
+    const headline = attrs.reason === "boiler_off" && action === "hold"
+      ? t.boilerOffHeadline
+      : t[action].replace("{dial}", this.#num(rec));
     const reason = t.reasons[attrs.reason];
+    const reasonChange = attrs.reason_room_change_2h_c ?? attrs.reason_room_change_4h_c;
     const detail = attrs.reason_room
-      ? `${this.#name(attrs.reason_room)} · ${this.#temp(attrs.reason_room_temperature_c)}`
+      ? `${this.#name(attrs.reason_room)} · ${this.#temp(attrs.reason_room_temperature_c)}${
+        reasonChange != null ? ` (${reasonChange > 0 ? "+" : ""}${this.#temp(reasonChange)})` : ""
+      }`
       : "";
+    const waterNow = interpolateWater(config.dial_scale, current);
+    const waterRec = interpolateWater(config.dial_scale, rec);
+    const currentSub = current === 0 ? t.dialOff : waterNow != null ? `≈ ${this.#temp(waterNow)}` : "";
+    const recSub = rec === 0 ? t.dialOff : waterRec != null ? `≈ ${this.#temp(waterRec)}` : "";
+    const canWrite = Boolean(config.dial_writable);
+    const showApply = canWrite && (action === "raise" || action === "lower") && rec != null && rec !== current;
+
+    const marks = [];
+    if (maxDial <= 10) {
+      for (let m = 0; m <= maxDial; m += 1) marks.push(m);
+    }
+
     const rooms = Object.entries(config.room_weights);
+    const deltas = attrs.room_changes_2h_c ?? {};
     const day = this.#isDay();
     const { day_min, day_max, night_min } = config.settings;
     const minimum = day ? day_min : night_min;
@@ -179,36 +230,143 @@ class HeatDialPanel extends HTMLElement {
       low: attrs.forecast_sustained_low_c,
       end: attrs.forecast_end_c,
     });
+    const settlingPill = attrs.settling_until
+      ? `<span>${t.settlingUntil.replace("{time}", this.#time(new Date(attrs.settling_until)))}</span>`
+      : "";
+
     page.innerHTML = `<div class="layout overview">
       <section class="block main" data-advice="${action}">
-        <p class="label">${t.decision}</p>
-        <h2 class="headline">${t[action].replace("{dial}", rec)}</h2>
-        ${reason ? `<p>${reason}</p>` : ""}
-        ${detail ? `<p class="description">${escape(detail)}</p>` : ""}
-        <dl class="dial-states dial-summary">
-          <div><dt>${t.current}</dt><dd>${current ?? "—"}</dd>${flow(current)}</div>
-          <div><dt>${t.recommended}</dt><dd>${rec ?? "—"}</dd>${flow(rec)}</div>
-        </dl>
-        <div class="mode"><span>${config.shadow_mode ? t.shadow : t.notices}</span>
-          ${state?.last_updated ? `<span>${t.updated} ${this.#time(new Date(state.last_updated))}</span>` : ""}
+        <div class="main-head">
+          <p class="label">${t.decision}</p>
+          <div class="mode">
+            <span class="${config.shadow_mode ? "" : "pill-live"}">${config.shadow_mode ? t.shadow : t.notices}</span>
+            ${attrs.would_notify ? `<span class="pill-accent">${t.wouldNotify}</span>` : ""}
+            ${settlingPill}
+            ${state?.last_updated ? `<span>${t.updated} ${this.#time(new Date(state.last_updated))}</span>` : ""}
+          </div>
+        </div>
+        <h2 class="headline">${escape(headline)}</h2>
+        ${reason ? `<p class="reason-line">${escape(reason)}</p>` : ""}
+        ${detail ? `<p class="detail-chip">${escape(detail)}</p>` : ""}
+        ${showApply ? `<button type="button" class="apply-cta" data-apply-dial="${rec}">✓ ${escape(t.applyAdvice.replace("{dial}", this.#num(rec)))}${waterRec != null ? ` (≈ ${this.#temp(waterRec)})` : ""}</button>` : ""}
+
+        <div class="dial-widget">
+          <div class="dial-widget-head">
+            <div class="dial-widget-title">
+              <span class="dial-knob-badge" aria-hidden="true">${KNOB_SVG}</span>
+              <div>
+                <strong>${t.current}</strong>
+                <small>${escape(currentSub || (canWrite ? "" : t.dialReadOnly))}</small>
+              </div>
+            </div>
+            <div class="dial-rec-pill">
+              <span>${t.recommended}</span>
+              <strong>${this.#num(rec)}${recSub ? ` <small>${escape(recSub)}</small>` : ""}</strong>
+            </div>
+          </div>
+
+          <div class="dial-bar">
+            <button type="button" data-dial-delta="-${dialStep}" aria-label="${escape(`${t.decrease} · ${t.current}`)}" ${!canWrite || (current != null && current <= 0) ? "disabled" : ""}>−</button>
+            <input type="text" inputmode="decimal" data-dial-input aria-label="${escape(t.current)}"
+              value="${current != null ? escape(String(current)) : ""}" placeholder="—" ${canWrite ? "" : "readonly"}>
+            <button type="button" data-dial-delta="${dialStep}" aria-label="${escape(`${t.increase} · ${t.current}`)}" ${!canWrite || (current != null && current >= maxDial) ? "disabled" : ""}>+</button>
+          </div>
+
+          ${marks.length && canWrite ? `<div class="dial-marks" role="group" aria-label="${escape(t.current)}">${marks.map((mark) =>
+            `<button type="button" data-dial-set="${mark}" data-active="${current != null && Math.abs(current - mark) < 1e-6}" data-recommended="${rec != null && Math.abs(rec - mark) < 1e-6}">${mark === 0 ? t.dialOffShort : mark}</button>`
+          ).join("")}</div>` : ""}
+
+          <div class="dial-foot">
+            <span>${escape(canWrite ? t.dialHint : t.dialReadOnly)}</span>
+            <span data-dial-status role="status"></span>
+          </div>
         </div>
       </section>
+
       <section class="block weather">
         <h2>${t.outside}</h2>
-        <div class="weather-now"><strong>${this.#temp(attrs.outdoor_temperature_c)}</strong><p class="description">${t.outdoor}</p></div>
+        <div class="weather-now">
+          <div>
+            <strong>${this.#temp(attrs.outdoor_temperature_c)}</strong>
+            <p class="description">${t.outdoor}</p>
+          </div>
+          ${attrs.weather_provider_temperature_c != null
+            ? `<span class="weather-provider">${t.providerNow}: <b>${this.#temp(attrs.weather_provider_temperature_c)}</b></span>`
+            : ""}
+        </div>
         <dl class="weather-facts">${facts.filter(([, value]) => value != null).map(([key, value]) =>
           `<div><dt>${t[key]}</dt><dd>${key === "trend" && value > 0 ? "+" : ""}${this.#temp(value)}</dd></div>`
         ).join("")}</dl>
         ${attrs.forecast_sustained_low_c == null ? `<p class="description">${t.noForecast}</p>` : ""}
       </section>
+
       <section class="rooms">
-        <div class="room-heading"><h2>${t.rooms}</h2>
-          <p class="description">${day ? t.day : t.nightComfort} ${this.#temp(minimum)} – ${this.#temp(day_max)}</p></div>
+        <div class="room-heading">
+          <h2>${t.rooms}</h2>
+          <p class="description">${day ? t.day : t.nightComfort}: ${this.#temp(minimum)} – ${this.#temp(day_max)}</p>
+        </div>
         <div class="room-list">${rooms.map(([id, weight]) =>
-          this.#roomCard(id, weight, this.#liveRoomTemperature(id), minimum, day_max)
+          this.#roomCard(id, weight, this.#liveRoomTemperature(id), deltas[id] ?? null, minimum, day_max, attrs.reason_room === id)
         ).join("")}</div>
       </section>
     </div>`;
+
+    if (canWrite) this.#bindDialControls(page, maxDial);
+  }
+
+  #bindDialControls(page, maxDial) {
+    const input = page.querySelector("[data-dial-input]");
+    const status = page.querySelector("[data-dial-status]");
+    const commit = async (targetValue) => {
+      if (this.#dialBusy) return;
+      const parsed = numeric(targetValue);
+      if (parsed == null) return;
+      const clamped = Math.round(Math.max(0, Math.min(maxDial, parsed)) * 100) / 100;
+      input.value = String(clamped);
+      this.#dialBusy = true;
+      if (status) {
+        status.classList.remove("error");
+        status.textContent = this.#t.dialSaving;
+      }
+      const entityId = this.#config.dial;
+      const domain = entityId.split(".")[0];
+      try {
+        await this.#hass.callService(domain, "set_value", { entity_id: entityId, value: clamped });
+        if (status) status.textContent = "";
+      } catch {
+        if (status) {
+          status.classList.add("error");
+          status.textContent = this.#t.dialError;
+        }
+      } finally {
+        this.#dialBusy = false;
+      }
+    };
+
+    for (const button of page.querySelectorAll("[data-dial-delta]")) {
+      button.addEventListener("click", () => {
+        const base = numeric(input.value) ?? numeric(this.#dialState?.state) ?? 0;
+        const delta = Number(button.dataset.dialDelta);
+        commit(base + delta);
+      });
+    }
+    for (const button of page.querySelectorAll("[data-dial-set]")) {
+      button.addEventListener("click", () => commit(Number(button.dataset.dialSet)));
+    }
+    const applyBtn = page.querySelector("[data-apply-dial]");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => commit(Number(applyBtn.dataset.applyDial)));
+    }
+    input?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        input.blur();
+      }
+    });
+    input?.addEventListener("change", () => {
+      const parsed = numeric(input.value);
+      if (parsed != null) commit(parsed);
+    });
   }
 
   #liveRoomTemperature(id) {
@@ -219,7 +377,7 @@ class HeatDialPanel extends HTMLElement {
     return toCelsius(numeric(state.state), state.attributes.unit_of_measurement);
   }
 
-  #roomCard(id, weight, value, minimum, maximum) {
+  #roomCard(id, weight, value, delta, minimum, maximum, highlight) {
     const t = this.#t;
     const status = value === null ? "missing" : value < minimum ? "cool" : value > maximum ? "warm" : "comfort";
     const span = maximum - minimum + 4;
@@ -229,9 +387,19 @@ class HeatDialPanel extends HTMLElement {
       : status === "comfort" ? t.inComfort : t.noRoomReading;
     const weightLabel = weight === 0 ? t.roomMonitor
       : `${t.weight} ${new Intl.NumberFormat(this.#locale).format(weight)}`;
-    return `<article class="block room-card" data-comfort="${status}" data-monitor="${weight === 0}">
+    let trendHtml = "";
+    if (delta != null && Number.isFinite(delta)) {
+      const dir = delta >= 0.15 ? "up" : delta <= -0.15 ? "down" : "flat";
+      const arrow = dir === "up" ? "↗" : dir === "down" ? "↘" : "→";
+      const sign = delta > 0 ? "+" : "";
+      trendHtml = `<span class="room-trend" data-dir="${dir}" title="${escape(t.trend2h)}">${arrow} ${sign}${this.#num(delta, 1)}° / ${t.trend2h}</span>`;
+    }
+    return `<article class="block room-card" data-comfort="${status}" data-monitor="${weight === 0}" data-highlight="${highlight}">
       <div class="room-card-title"><h3>${escape(this.#name(id))}</h3><small>${weightLabel}</small></div>
-      <div class="temperature">${this.#temp(value)}</div>
+      <div class="room-reading">
+        <div class="temperature">${this.#temp(value)}</div>
+        ${trendHtml}
+      </div>
       <div class="comfort-track" style="--edge:${edge}%;--position:${position}%" aria-hidden="true">
         ${value === null ? "" : "<i></i>"}
       </div>
@@ -263,9 +431,11 @@ class HeatDialPanel extends HTMLElement {
     const request = ++this.#request;
     this.#plots = [];
     plots.textContent = this.#t.loading;
-    const { room_weights, dial, outdoor, entities } = this.#config;
+    const { room_weights, dial, outdoor, entities, settings } = this.#config;
     const rooms = Object.keys(room_weights);
-    const ids = [...new Set([...rooms, dial, outdoor, entities.recommended_dial, entities.recommendation].filter(Boolean))];
+    const ids = [...new Set([
+      ...rooms, dial, outdoor, entities.recommended_dial, entities.recommendation, entities.reason,
+    ].filter(Boolean))];
     const end = Date.now();
     const start = end - hours * HOUR_MS;
     try {
@@ -285,21 +455,26 @@ class HeatDialPanel extends HTMLElement {
         }).filter(([ts]) => Number.isFinite(ts)),
       });
       const charts = [
-        { label: t.roomChart, lines: rooms.map((id) => series(id, this.#name(id), true)), step: false, unit: "°C" },
+        {
+          label: t.roomChart, lines: rooms.map((id) => series(id, this.#name(id), true)),
+          step: false, unit: "°C", band: [settings.day_min, settings.day_max],
+        },
         { label: t.outdoor, lines: [series(outdoor, t.outdoor, true)], step: false, unit: "°C" },
-        { label: t.dialChart, lines: [
-          series(dial, t.current, false), series(entities.recommended_dial, t.recommended, false),
-        ], step: true, unit: "" },
+        {
+          label: t.dialChart, lines: [
+            series(dial, t.current, false), series(entities.recommended_dial, t.recommended, false),
+          ], step: true, unit: "",
+        },
       ];
       plots.innerHTML = charts.map(({ label, lines, unit }, index) => {
-        const hasValues = lines.some(({ data }) => data.some(([, value]) => value !== null));
+        const hasValues = lines.some(({ data: points }) => points.some(([, value]) => value !== null));
         return `<section class="block history-card"><h2>${label}</h2>
           ${hasValues && unit ? `<small class="plot-unit">${unit}</small>` : ""}
           ${hasValues ? `<canvas data-plot="${index}" role="img" aria-label="${label}"></canvas><ul class="legend">${lines.map((line, i) =>
-            `<li><i style="--series:var(${CHART_COLORS[i % CHART_COLORS.length]});border-top-style:${i % 2 ? "dashed" : "solid"}"></i>${escape(line.label)}${line.data.at(-1)?.[1] != null ? ` <strong>${unit === "°C" ? this.#temp(line.data.at(-1)[1]) : line.data.at(-1)[1]}</strong>` : ""}</li>`
+            `<li><i style="--series:var(${CHART_COLORS[i % CHART_COLORS.length]});border-top-style:${i % 2 ? "dashed" : "solid"}"></i>${escape(line.label)}${line.data.at(-1)?.[1] != null ? ` <strong>${unit === "°C" ? this.#temp(line.data.at(-1)[1]) : this.#num(line.data.at(-1)[1])}</strong>` : ""}</li>`
           ).join("")}</ul>` : `<p class="description">${t.noHistory}</p>`}
         </section>`;
-      }).join("") + this.#decisionHistory(data[entities.recommendation] ?? [], start, end);
+      }).join("") + this.#decisionHistory(data[entities.recommendation] ?? [], data[entities.reason] ?? [], start, end);
       this.#plots = Array.from(plots.querySelectorAll("canvas"), (canvas) => ({
         canvas, start, end, ...charts[Number(canvas.dataset.plot)],
       }));
@@ -309,19 +484,36 @@ class HeatDialPanel extends HTMLElement {
     }
   }
 
-  #decisionHistory(rows, start, end) {
+  #decisionHistory(actionRows, reasonRows, start, end) {
     const t = this.#t;
-    const changes = rows.map((row) => ({ at: (row.lc ?? row.lu) * 1000, action: row.s }))
+    const changes = actionRows.map((row) => ({ at: (row.lc ?? row.lu) * 1000, action: row.s }))
       .filter(({ at }) => Number.isFinite(at) && at < end);
-    const last = changes.slice(-5).reverse();
+    const reasons = reasonRows.map((row) => ({ at: (row.lc ?? row.lu) * 1000, reason: row.s }))
+      .filter(({ at }) => Number.isFinite(at) && at < end);
+    const reasonAt = (ts) => {
+      let match = null;
+      for (const item of reasons) {
+        if (item.at <= ts + 2000) match = item.reason;
+        else break;
+      }
+      return match;
+    };
+    const last = changes.slice(-12).reverse();
     const spans = changes.map(({ at, action }, index) => {
       const width = 100 * (Math.min(end, changes[index + 1]?.at ?? end) - Math.max(start, at)) / (end - start);
       return width > 0 ? `<i data-action="${["hold", "raise", "lower", "wait"].includes(action) ? action : "missing"}" style="width:${width}%"></i>` : "";
     }).join("");
     return `<section class="block history-card"><h2>${t.decisions}</h2>
       ${last.length ? `<div class="decision-track" aria-hidden="true">${spans}</div>
-        <ol class="decision-list">${last.map(({ at, action }) => `<li><time datetime="${new Date(at).toISOString()}">${this.#historyDate(at, end - start)}</time>
-          <span>${t.actions[action] ?? t.noRoomReading}</span></li>`).join("")}</ol>`
+        <ol class="decision-list">${last.map(({ at, action }) => {
+          const reasonCode = reasonAt(at);
+          const reasonText = reasonCode ? (t.reasons[reasonCode] ?? reasonCode) : "";
+          return `<li>
+            <time datetime="${new Date(at).toISOString()}">${this.#historyDateTime(at, end - start)}</time>
+            <span class="decision-badge" data-action="${escape(action)}">${t.actions[action] ?? t.noRoomReading}</span>
+            <span class="decision-reason">${escape(reasonText)}</span>
+          </li>`;
+        }).join("")}</ol>`
         : `<p class="description">${t.noHistory}</p>`}</section>`;
   }
 
@@ -332,8 +524,15 @@ class HeatDialPanel extends HTMLElement {
     }).format(ts);
   }
 
+  #historyDateTime(ts, span) {
+    if (span <= 24 * HOUR_MS) return this.#time(ts);
+    return new Intl.DateTimeFormat(this.#locale, {
+      day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: this.#hass.config?.time_zone,
+    }).format(ts);
+  }
+
   #drawPlots() {
-    for (const { canvas, lines, start, end, step } of this.#plots) {
+    for (const { canvas, lines, start, end, step, band } of this.#plots) {
       const width = canvas.clientWidth;
       if (!width || !canvas.isConnected) continue;
       const height = canvas.clientHeight;
@@ -346,25 +545,40 @@ class HeatDialPanel extends HTMLElement {
       const css = getComputedStyle(canvas);
       const x = (ts) => 39 + (width - 50) * (Math.min(end, Math.max(start, ts)) - start) / (end - start);
       let low = Infinity, high = -Infinity;
+      let hasFractional = false;
       for (const { data } of lines) for (const [, value] of data) {
         if (value === null) continue;
         low = Math.min(low, value);
         high = Math.max(high, value);
+        if (!Number.isInteger(value)) hasFractional = true;
+      }
+      if (band) {
+        low = Math.min(low, band[0]);
+        high = Math.max(high, band[1]);
       }
       const bottom = step ? 0 : Math.floor(low);
-      const top = step ? Math.max(3, high) : Math.max(bottom + 1, Math.ceil(high));
+      const top = step ? Math.max(3, Math.ceil(high)) : Math.max(bottom + 1, Math.ceil(high));
       const y = (v) => 12 + (height - 42) * (top - v) / (top - bottom);
+
+      if (band) {
+        ctx.fillStyle = "rgba(64, 152, 98, 0.12)";
+        const yTop = y(Math.min(top, band[1]));
+        const yBot = y(Math.max(bottom, band[0]));
+        ctx.fillRect(x(start), yTop, x(end) - x(start), Math.max(0, yBot - yTop));
+      }
+
       const ticks = Math.min(step ? top : 4, 6);
       ctx.strokeStyle = css.getPropertyValue("--divider-color").trim() || "#606060";
       ctx.fillStyle = css.getPropertyValue("--secondary-text-color").trim() || "#888";
+      ctx.textAlign = "left";
       for (let i = 0; i <= ticks; i += 1) {
         const raw = bottom + (top - bottom) * i / ticks;
-        const value = step ? Math.round(raw) : raw;
+        const value = step && !hasFractional ? Math.round(raw) : raw;
         ctx.beginPath();
         ctx.moveTo(x(start), y(value));
         ctx.lineTo(x(end), y(value));
         ctx.stroke();
-        ctx.fillText(step ? String(value) : value.toFixed(1), 1, y(value) + 4);
+        ctx.fillText(step && Number.isInteger(value) ? String(value) : value.toFixed(1), 1, y(value) + 4);
       }
       ctx.textAlign = "center";
       for (let i = 1; i <= 3; i += 1) {
@@ -402,16 +616,28 @@ class HeatDialPanel extends HTMLElement {
     const states = Object.entries(this.#hass.states);
     const temperatures = states.filter(([, state]) => state.attributes.device_class === "temperature")
       .map(([id]) => id).filter((id) => id.startsWith("sensor."));
-    const dialIds = states.filter(([id, state]) => /^(input_number|number)\./.test(id)
-      || (id.startsWith("sensor.") && numeric(state.state) !== null)).map(([id]) => id);
+    const builtinId = config.builtin_dial_entity;
+    const dialIds = states.filter(([id, state]) => id !== builtinId && (
+      /^(input_number|number)\./.test(id) || (id.startsWith("sensor.") && numeric(state.state) !== null)
+    )).map(([id]) => id);
     const weatherIds = Object.keys(this.#hass.states).filter((id) => id.startsWith("weather."));
     const ordered = (ids, saved) => [...new Set([...ids, ...saved].filter(Boolean))].sort(
       (left, right) => this.#name(left).localeCompare(this.#name(right), this.#locale)
     );
+    const configuredDial = config.uses_builtin_dial ? "" : (config.configured_dial || config.dial || "");
+    const dialSelect = `<label>${t.dialSource}
+      <select name="dial">
+        <option value="" ${configuredDial === "" ? "selected" : ""}>${escape(t.builtinDial)}</option>
+        ${ordered(dialIds, [configuredDial]).map((id) =>
+          `<option value="${escape(id)}" ${configuredDial === id ? "selected" : ""}>${escape(this.#name(id))}</option>`
+        ).join("")}
+      </select></label>`;
     const select = (key, label, ids, saved, optional = false) => `<label>${label}
       <select name="${key}" ${optional ? "" : "required"}>
         <option value="" ${optional ? "" : "disabled"}>—</option>
-        ${ordered(ids, [saved]).map((id) => `<option value="${escape(id)}" ${saved === id ? "selected" : ""}>${escape(this.#name(id))}</option>`).join("")}
+        ${ordered(ids, [saved]).map((id) =>
+          `<option value="${escape(id)}" ${saved === id ? "selected" : ""}>${escape(this.#name(id))}</option>`
+        ).join("")}
       </select></label>`;
     const rows = (keys, temperature) => keys.map((key) => `<div class="setting-row">
       <label for="heatdial-${key}">${t[key]}</label>
@@ -419,44 +645,59 @@ class HeatDialPanel extends HTMLElement {
         min="${temperature ? 10 : 0}" max="${temperature ? 35 : 24}"
         step="${temperature ? 0.5 : 1}" required>`, t[key], temperature ? 0.5 : 1)}
     </div>`).join("");
+    const currentStep = config.settings.dial_step ?? 0.5;
+
     page.innerHTML = `<form class="settings-grid">
       <div class="settings-column">
-      <section class="block"><h2>${t.comfortTitle}</h2>${rows(COMFORT_FIELDS, true)}</section>
-      <section class="block"><h2>${t.scheduleTitle}</h2>${rows(SCHEDULE_FIELDS, false)}</section>
-      <section class="block"><h2>${t.modeTitle}</h2>
-        <label class="checkbox"><input type="checkbox" name="shadow_mode" ${config.shadow_mode ? "checked" : ""}>${t.shadowMode}</label>
-      </section>
+        <section class="block"><h2>${t.comfortTitle}</h2>${rows(COMFORT_FIELDS, true)}</section>
+        <section class="block"><h2>${t.scheduleTitle}</h2>${rows(SCHEDULE_FIELDS, false)}</section>
+        <section class="block"><h2>${t.modeTitle}</h2>
+          <label class="checkbox"><input type="checkbox" name="shadow_mode" ${config.shadow_mode ? "checked" : ""}>${t.shadowMode}</label>
+        </section>
       </div>
       <div class="settings-column">
-      <section class="block"><h2>${t.inputs}</h2>
-        <div class="source-fields">
-          ${select("dial", t.dialSource, dialIds, config.dial)}
-          <div class="source-preview"><span>${t.current}</span><output data-dial-preview>—</output></div>
-          ${select("outdoor", t.outdoor, temperatures, config.outdoor)}
-          ${select("weather", t.weatherSource, weatherIds, config.weather, true)}
-        </div>
-      </section>
-      <section class="block"><h2>${t.roomSettings}</h2>
-        <p class="description">${t.weightHelp}</p>
-        <div class="selected-rooms"></div>
-        <label class="room-search">${t.addRoom}
-          <input type="search" autocomplete="off" placeholder="${t.searchRoom}"></label>
-        <div class="room-results" aria-live="polite"></div>
-      </section>
+        <section class="block"><h2>${t.inputs}</h2>
+          <div class="source-fields">
+            ${dialSelect}
+            <div class="source-preview"><span>${t.current}</span><output data-dial-preview>—</output></div>
+            ${select("outdoor", t.outdoor, temperatures, config.outdoor)}
+            ${select("weather", t.weatherSource, weatherIds, config.weather, true)}
+          </div>
+        </section>
+        <section class="block"><h2>${t.roomSettings}</h2>
+          <p class="description">${t.weightHelp}</p>
+          <div class="selected-rooms"></div>
+          <label class="room-search">${t.addRoom}
+            <input type="search" autocomplete="off" placeholder="${t.searchRoom}"></label>
+          <div class="room-results" aria-live="polite"></div>
+        </section>
       </div>
       <div class="settings-column">
-      <section class="block"><h2>${t.scale}</h2><p class="description">${t.scaleHelp}</p>
-        <table><thead><tr><th scope="col">${t.dialStep}</th><th scope="col">${t.water}</th></tr></thead>
-          <tbody id="scale-rows"></tbody></table>
-        <div class="tools">
-          <button type="button" data-scale="add">${t.addStep}</button>
-          <button type="button" data-scale="remove">${t.removeStep}</button>
-        </div>
-      </section>
+        <section class="block"><h2>${t.scale}</h2>
+          <div class="setting-row">
+            <label for="heatdial-dial_step">${t.dial_step}</label>
+            ${this.#stepper(`<input type="number" id="heatdial-dial_step" name="dial_step" value="${escape(currentStep)}"
+              min="0.1" max="1" step="any" required>`, t.dial_step, 0.25)}
+          </div>
+          <div class="step-presets" role="group" aria-label="${escape(t.dial_step)}">
+            ${DIAL_STEP_PRESETS.map((preset) =>
+              `<button type="button" data-step-preset="${preset}" aria-pressed="${Math.abs(currentStep - preset) < 1e-6}">${this.#num(preset)}</button>`
+            ).join("")}
+          </div>
+          <p class="description" style="margin-top:8px">${t.dialStepHelp}</p>
+          <p class="description" style="margin-top:10px">${t.scaleHelp}</p>
+          <table><thead><tr><th scope="col">${t.dialStep}</th><th scope="col">${t.water}</th></tr></thead>
+            <tbody id="scale-rows"></tbody></table>
+          <div class="tools">
+            <button type="button" data-scale="add">${t.addStep}</button>
+            <button type="button" data-scale="remove">${t.removeStep}</button>
+          </div>
+        </section>
       </div>
       ${this.#advancedSettings(config)}
       <div class="save-row"><button type="submit">${t.save}</button><span role="status"></span></div>
     </form>`;
+
     const form = page.querySelector("form");
     this.#editRooms(form, temperatures);
     const table = form.querySelector("#scale-rows");
@@ -476,6 +717,32 @@ class HeatDialPanel extends HTMLElement {
         renderScale(values);
       });
     }
+    const stepInput = form.querySelector("#heatdial-dial_step");
+    const syncPresets = () => {
+      const val = numeric(stepInput.value);
+      for (const btn of form.querySelectorAll("[data-step-preset]")) {
+        btn.setAttribute("aria-pressed", String(val != null && Math.abs(val - Number(btn.dataset.stepPreset)) < 1e-6));
+      }
+    };
+    for (const btn of form.querySelectorAll("[data-step-preset]")) {
+      btn.addEventListener("click", () => {
+        stepInput.value = btn.dataset.stepPreset;
+        syncPresets();
+      });
+    }
+    stepInput.addEventListener("input", syncPresets);
+    stepInput.addEventListener("change", syncPresets);
+
+    const resetBtn = form.querySelector("[data-reset-tuning]");
+    if (resetBtn && config.tuning_defaults) {
+      resetBtn.addEventListener("click", () => {
+        for (const [key, value] of Object.entries(config.tuning_defaults)) {
+          const input = form.querySelector(`[name="${key}"]`);
+          if (input) input.value = String(value);
+        }
+      });
+    }
+
     form.addEventListener("click", (event) => {
       const button = event.target.closest("[data-step]");
       if (!button) return;
@@ -494,10 +761,13 @@ class HeatDialPanel extends HTMLElement {
     const t = this.#t;
     return `<details class="block advanced-settings">
       <summary>${t.advancedTitle}</summary>
-      <p class="description">${t.advancedHelp}</p>
+      <div class="advanced-head">
+        <p class="description">${t.advancedHelp}</p>
+        ${config.tuning_defaults ? `<button type="button" data-reset-tuning>${t.resetDefaults}</button>` : ""}
+      </div>
       <div class="advanced-grid">${Object.entries(TUNING_GROUPS).map(([group, keys]) => `
         <section><h3>${t[group]}</h3>
-          ${keys.map((key) => {
+          ${keys.filter((key) => config.tuning_limits[key]).map((key) => {
             const [min, max, step] = config.tuning_limits[key];
             return `<div class="setting-row">
               <label for="heatdial-${key}">${t[key]}</label>
@@ -523,8 +793,9 @@ class HeatDialPanel extends HTMLElement {
     const source = this.shadowRoot.querySelector('[name="dial"]');
     const preview = this.shadowRoot.querySelector("[data-dial-preview]");
     if (!source || !preview) return;
-    const value = numeric(this.#hass.states[source.value]?.state);
-    const display = String(value ?? "—");
+    const entityId = source.value || this.#config.builtin_dial_entity;
+    const value = numeric(this.#hass.states[entityId]?.state);
+    const display = this.#num(value);
     if (preview.textContent !== display) preview.textContent = display;
   }
 
@@ -593,22 +864,29 @@ class HeatDialPanel extends HTMLElement {
     status.classList.remove("error");
     status.textContent = t.saving;
     const formData = new FormData(form);
-    const values = Object.fromEntries(FIELDS.map((key) => [key, Number(formData.get(key))]));
+    const values = Object.fromEntries(FIELDS.map((key) => [key, numeric(formData.get(key))]));
     const tuning = Object.fromEntries(Object.keys(config.tuning_limits ?? {}).map((key) => [
-      key, Number(formData.get(key)),
+      key, numeric(formData.get(key)),
     ]));
     const dialScale = formData.getAll("scale_row").map((value) => numeric(value));
     const weights = Object.fromEntries(Array.from(form.querySelectorAll("[data-room]"), (input) => [
-      input.dataset.room, Number(input.value),
+      input.dataset.room, numeric(input.value) ?? 0,
     ]));
+    const positiveWeights = Object.values(weights).filter((w) => w > 0);
+    const threshold = positiveWeights.length ? Math.min(1, Math.max(...positiveWeights)) : 1;
+    const primaryRooms = Object.keys(weights).filter((key) => weights[key] >= threshold);
+    const secondaryRooms = Object.keys(weights).filter((key) => weights[key] < threshold);
+    const selectedDial = String(formData.get("dial") ?? "").trim();
+    const selectedWeather = String(formData.get("weather") ?? "").trim();
     const data = {
-      ...values, ...tuning, shadow_mode: formData.has("shadow_mode"), dial: formData.get("dial"),
+      ...values, ...tuning, shadow_mode: formData.has("shadow_mode"),
       outdoor: formData.get("outdoor"), dial_scale: dialScale.map((value) => value ?? "-").join(";"),
-      primary_rooms: Object.keys(weights).filter((key) => weights[key] >= 1),
-      secondary_rooms: Object.keys(weights).filter((key) => weights[key] < 1),
+      primary_rooms: primaryRooms,
+      secondary_rooms: secondaryRooms,
       room_weights: JSON.stringify(weights),
     };
-    if (formData.get("weather")) data.weather = formData.get("weather");
+    if (selectedDial) data.dial = selectedDial;
+    if (selectedWeather) data.weather = selectedWeather;
     try {
       const flow = await this.#hass.callApi("POST", OPTIONS, { handler: config.entry_id });
       const result = await this.#hass.callApi("POST", `${OPTIONS}/${flow.flow_id}`, data);
@@ -617,7 +895,18 @@ class HeatDialPanel extends HTMLElement {
         status.textContent = t[result.errors?.base] ?? t.saveError;
         return;
       }
-      this.#config = { ...config, ...data, settings: values, tuning, dial_scale: dialScale, room_weights: weights };
+      const usesBuiltin = !selectedDial || selectedDial === config.builtin_dial_entity;
+      const effectiveDial = usesBuiltin ? config.builtin_dial_entity : selectedDial;
+      this.#config = {
+        ...config, ...data,
+        uses_builtin_dial: usesBuiltin,
+        configured_dial: selectedDial,
+        dial: effectiveDial,
+        dial_writable: usesBuiltin || /^(input_number|number)\./.test(effectiveDial),
+        weather: selectedWeather || null,
+        settings: { ...values, max_dial: dialScale.length },
+        tuning, dial_scale: dialScale, room_weights: weights,
+      };
       status.textContent = t.saved;
     } catch {
       status.classList.add("error");

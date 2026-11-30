@@ -4,18 +4,22 @@
     "step": {
       "user": {
         "title": "Set up HeatDial",
-        "description": "HeatDial reads your sensors and recommends manual adjustments. If the scale is blank, dial positions are inferred from the numeric helper.",
+        "description": "HeatDial reads your sensors and recommends manual boiler adjustments. Leave the external dial helper empty to use HeatDial's built-in dial control.",
         "data": {
-          "dial": "Current dial helper",
+          "dial": "External dial helper (optional, leave empty for built-in dial)",
           "outdoor": "Outdoor thermometer",
           "weather": "Hourly weather source",
           "primary_rooms": "Primary room thermometers",
           "secondary_rooms": "Secondary room thermometers",
           "room_weights": "Room weights by sensor entity ID (JSON)",
+          "dial_step": "Dial step size (e.g. 0.5 for half-steps, 1 for whole marks)",
           "cold_minutes": "Cold confirmation at weight 1 (min)",
           "deep_cold_minutes": "Deep cold confirmation at weight 1 (min)",
           "deep_cold_degrees": "Deep cold below lower limit (°C)",
           "secondary_margin_degrees": "Cold margin at weight 0.5 (°C)",
+          "rapid_drop_degrees": "Rapid room drop over 2 h (°C, 0 disables)",
+          "rapid_drop_margin_degrees": "Margin above day minimum for rapid drop (°C)",
+          "hot_cooling_degrees": "Suppress overheating reduction if room cooled over 2 h (°C, 0 disables)",
           "airing_drop_degrees": "Sudden room drop (°C)",
           "airing_peer_degrees": "Maximum drop in other rooms (°C)",
           "airing_minutes": "Airing pause (min, 0 disables)",
@@ -28,6 +32,7 @@
           "rebound_degrees": "Forecast recovery above current outdoor temperature (°C)",
           "confirmation_minutes": "Dial advice confirmation (min)",
           "settling_minutes": "Wait after a dial change (min)",
+          "dropout_hold_minutes": "Hold last reading during brief sensor dropout (min, 0 disables)",
           "shadow_mode": "Shadow mode",
           "day_min": "Day minimum (°C)",
           "day_max": "Day maximum (°C)",
@@ -44,7 +49,7 @@
     },
     "error": {
       "invalid_schedule": "Check the order of the day, evening and reduction hours.",
-      "invalid_number": "Use whole hours.",
+      "invalid_number": "Use whole hours and a dial step between 0.1 and 1.",
       "invalid_room_weights": "Enter weights from 0 to 2, with at least one positive room weight.",
       "invalid_tuning": "Check the advanced settings ranges and make sure the related thresholds are in order.",
       "invalid_scale": "Enter increasing water temperatures separated by semicolons.",
@@ -62,16 +67,20 @@
         "title": "HeatDial settings",
         "description": "Shadow mode shows advice on the dashboard with notification events paused.",
         "data": {
-          "dial": "Current dial helper",
+          "dial": "External dial helper (optional, leave empty for built-in dial)",
           "outdoor": "Outdoor thermometer",
           "weather": "Hourly weather source",
           "primary_rooms": "Primary room thermometers",
           "secondary_rooms": "Secondary room thermometers",
           "room_weights": "Room weights by sensor entity ID (JSON)",
+          "dial_step": "Dial step size (e.g. 0.5 for half-steps, 1 for whole marks)",
           "cold_minutes": "Cold confirmation at weight 1 (min)",
           "deep_cold_minutes": "Deep cold confirmation at weight 1 (min)",
           "deep_cold_degrees": "Deep cold below lower limit (°C)",
           "secondary_margin_degrees": "Cold margin at weight 0.5 (°C)",
+          "rapid_drop_degrees": "Rapid room drop over 2 h (°C, 0 disables)",
+          "rapid_drop_margin_degrees": "Margin above day minimum for rapid drop (°C)",
+          "hot_cooling_degrees": "Suppress overheating reduction if room cooled over 2 h (°C, 0 disables)",
           "airing_drop_degrees": "Sudden room drop (°C)",
           "airing_peer_degrees": "Maximum drop in other rooms (°C)",
           "airing_minutes": "Airing pause (min, 0 disables)",
@@ -84,6 +93,7 @@
           "rebound_degrees": "Forecast recovery above current outdoor temperature (°C)",
           "confirmation_minutes": "Dial advice confirmation (min)",
           "settling_minutes": "Wait after a dial change (min)",
+          "dropout_hold_minutes": "Hold last reading during brief sensor dropout (min, 0 disables)",
           "shadow_mode": "Shadow mode",
           "day_min": "Day minimum (°C)",
           "day_max": "Day maximum (°C)",
@@ -100,7 +110,7 @@
     },
     "error": {
       "invalid_schedule": "Check the order of the day, evening and reduction hours.",
-      "invalid_number": "Use whole hours.",
+      "invalid_number": "Use whole hours and a dial step between 0.1 and 1.",
       "invalid_room_weights": "Enter weights from 0 to 2, with at least one positive room weight.",
       "invalid_tuning": "Check the advanced settings ranges and make sure the related thresholds are in order.",
       "invalid_scale": "Enter increasing water temperatures separated by semicolons.",
@@ -110,6 +120,11 @@
     }
   },
   "entity": {
+    "number": {
+      "dial": {
+        "name": "Dial position"
+      }
+    },
     "sensor": {
       "recommendation": {
         "name": "Recommendation",
@@ -132,9 +147,11 @@
           "confirming": "Waiting for the suggested change to persist",
           "settling": "Waiting for rooms to respond to the last adjustment",
           "airing": "A primary room cooled abruptly",
+          "boiler_off": "Boiler is off (pilot)",
           "dial_limit": "The dial is at the configured limit",
           "room_conflict": "Rooms need different amounts of heat",
           "room_cold": "A priority room has been cold for a while",
+          "room_cooling": "A priority room is cooling rapidly toward the lower limit",
           "secondary_cold": "A secondary room has been cold for a while",
           "overnight_cold": "Cooling is likely to persist overnight",
           "room_hot": "A room has been warm for a while",

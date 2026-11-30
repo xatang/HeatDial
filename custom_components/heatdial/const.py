@@ -3,8 +3,11 @@
 from datetime import timedelta
 
 DOMAIN = "heatdial"
+BUILTIN_DIAL_ENTITY_ID = "number.heatdial_dial"
+
 CONF_DIAL = "dial"
 CONF_DIAL_SCALE = "dial_scale"
+CONF_DIAL_STEP = "dial_step"
 CONF_OUTDOOR = "outdoor"
 CONF_WEATHER = "weather"
 CONF_PRIMARY = "primary_rooms"
