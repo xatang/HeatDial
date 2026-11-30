@@ -60,11 +60,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatDialEntry) -> bool:
     )
 
     if not hass.is_running:
+        unsub_start = None
+
         @callback
         def on_started(_event: Event) -> None:
+            nonlocal unsub_start
+            unsub_start = None
             entry.async_create_task(hass, coordinator.async_refresh(), "Refresh after HA start")
 
-        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, on_started))
+        unsub_start = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, on_started)
+
+        @callback
+        def cancel_start() -> None:
+            if unsub_start is not None:
+                unsub_start()
+
+        entry.async_on_unload(cancel_start)
 
     return True
 
