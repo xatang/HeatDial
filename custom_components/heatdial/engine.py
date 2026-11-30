@@ -217,39 +217,98 @@ def step_dial(dial: float, action: str, step: float, maximum: int) -> float | No
     return max(1.0, round(dial - step, 2))
 
 
-def scale_temperature(scale: Sequence[float | None], dial: float | None) -> float | None:
+ScalePoint = tuple[float, float | None]
+
+
+def scale_max(scale: Sequence[ScalePoint]) -> int:
+    """Return the highest integer mark configured in the dial scale."""
+    if not scale:
+        return 1
+    return max(1, int(round(max(mark for mark, _ in scale))))
+
+
+def scale_temperature(scale: Sequence[ScalePoint], dial: float | None) -> float | None:
     """Look up or linearly interpolate water temperature for a dial position."""
-    if dial is None or not scale or dial < 1 or dial > len(scale):
+    if dial is None or not scale or dial < 1 or dial > scale[-1][0] + 1e-6:
         return None
-    low_index = int(dial) - 1
-    fraction = dial - int(dial)
-    if abs(fraction) < 1e-6:
-        return scale[low_index]
-    high_index = low_index + 1
-    if high_index >= len(scale):
-        return None
-    low_temp, high_temp = scale[low_index], scale[high_index]
-    if low_temp is None or high_temp is None:
-        return None
-    return round(low_temp + (high_temp - low_temp) * fraction, 1)
+    for mark, temp in scale:
+        if abs(mark - dial) < 1e-6:
+            return temp
+    for index in range(len(scale) - 1):
+        low_mark, low_temp = scale[index]
+        high_mark, high_temp = scale[index + 1]
+        if low_mark <= dial <= high_mark:
+            if low_temp is None or high_temp is None or high_mark == low_mark:
+                return None
+            ratio = (dial - low_mark) / (high_mark - low_mark)
+            return round(low_temp + (high_temp - low_temp) * ratio, 1)
+    return None
 
 
-def parse_scale(value: str) -> tuple[float | None, ...]:
-    """Parse rows separated by semicolons. A dash means unknown temperature."""
-    scale = []
-    for part in value.strip().split(";"):
-        part = part.strip()
-        if part in {"", "-"}:
-            scale.append(None)
+def parse_scale(value: str) -> tuple[ScalePoint, ...]:
+    """Parse semicolon-separated rows: '40;47;56' or explicit '1=40;1.5=43.5;2=47'."""
+    parts = [part.strip() for part in value.strip().split(";")]
+    explicit = any("=" in part for part in parts)
+    scale: list[ScalePoint] = []
+    for index, part in enumerate(parts, start=1):
+        if explicit:
+            if "=" not in part:
+                raise ValueError("Invalid dial scale")
+            raw_mark, raw_temp = (piece.strip() for piece in part.split("=", 1))
+            mark = number(raw_mark.replace(",", "."))
+            if mark is None or not 1 <= mark <= 24:
+                raise ValueError("Invalid dial mark")
+            mark = round(mark, 2)
         else:
-            temperature = number(part.replace(",", "."))
-            if temperature is None or not 0 < temperature <= 100:
+            mark = float(index)
+            raw_temp = part
+        if raw_temp in {"", "-"}:
+            temp = None
+        else:
+            temp = number(raw_temp.replace(",", "."))
+            if temp is None or not 0 < temp <= 100:
                 raise ValueError("Invalid water temperature")
-            scale.append(temperature)
-    known = [temperature for temperature in scale if temperature is not None]
-    if len(scale) > 24 or any(left >= right for left, right in zip(known, known[1:])):
+            temp = round(temp, 1)
+        scale.append((mark, temp))
+    if not scale or len(scale) > 100:
+        raise ValueError("Invalid dial scale")
+    marks = [mark for mark, _ in scale]
+    if marks[-1] > 24 or any(left >= right for left, right in zip(marks, marks[1:])):
+        raise ValueError("Invalid dial scale")
+    known = [temp for _, temp in scale if temp is not None]
+    if any(left >= right for left, right in zip(known, known[1:])):
         raise ValueError("Invalid dial scale")
     return tuple(scale)
+
+
+def resample_scale(scale: Sequence[ScalePoint], step: float) -> tuple[ScalePoint, ...]:
+    """Project a scale onto marks spaced by step, interpolating intermediate temperatures."""
+    if not scale:
+        return ()
+    step = dial_step_value(step)
+    top = scale_max(scale)
+    marks: list[float] = []
+    current = 1.0
+    while current < top - 1e-6:
+        marks.append(round(current, 2))
+        current = round(current + step, 6)
+    marks.append(float(top))
+    return tuple((mark, scale_temperature(scale, mark)) for mark in marks)
+
+
+def format_scale(scale: Sequence[ScalePoint]) -> str:
+    """Serialize a scale back to its compact config string."""
+    plain_integers = all(
+        abs(mark - index) < 1e-6 for index, (mark, _) in enumerate(scale, start=1)
+    )
+    parts = []
+    for mark, temp in scale:
+        temp_str = "-" if temp is None else str(clean_dial(temp))
+        if plain_integers:
+            parts.append(temp_str)
+        else:
+            parts.append(f"{clean_dial(mark)}={temp_str}")
+    return ";".join(parts)
 
 
 def _max_scale_rows(helper_max: object) -> int | None:
@@ -259,13 +318,15 @@ def _max_scale_rows(helper_max: object) -> int | None:
     return None
 
 
-def resolve_scale(value: str, helper_max: object) -> tuple[float | None, ...]:
+def resolve_scale(value: str, helper_max: object) -> tuple[ScalePoint, ...]:
     """Use the configured table or create blank rows from the recorded dial helper."""
     maximum = _max_scale_rows(helper_max)
     if not value.strip():
-        return (None,) * (maximum or 6)
+        return tuple((float(index), None) for index in range(1, (maximum or 6) + 1))
     scale = parse_scale(value)
-    return scale[:maximum] if maximum is not None else scale
+    if maximum is not None:
+        return tuple((mark, temp) for mark, temp in scale if mark <= maximum + 1e-6)
+    return scale
 
 
 def room_weights(raw: str, primary: Sequence[str], secondary: Sequence[str]) -> dict[str, float]:

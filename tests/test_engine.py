@@ -217,21 +217,38 @@ class HeatDialTests(unittest.TestCase):
         self.assertEqual(engine.scale_temperature(scale, 2.5), 51.5)
         self.assertEqual(engine.scale_temperature(scale, 1.25), 41.8)
         self.assertIsNone(engine.scale_temperature(scale, 0))
-        self.assertIsNone(engine.scale_temperature((40.0, None, 56.0), 1.5))
+        self.assertIsNone(engine.scale_temperature(((1.0, 40.0), (2.0, None), (3.0, 56.0)), 1.5))
+
+    def test_resample_and_explicit_fractional_scale(self):
+        base = engine.resolve_scale("40;47;56;63;70;77", 6)
+        half = engine.resample_scale(base, 0.5)
+        self.assertEqual(engine.scale_max(half), 6)
+        self.assertEqual(half, (
+            (1.0, 40.0), (1.5, 43.5), (2.0, 47.0), (2.5, 51.5), (3.0, 56.0),
+            (3.5, 59.5), (4.0, 63.0), (4.5, 66.5), (5.0, 70.0), (5.5, 73.5), (6.0, 77.0),
+        ))
+        serialized = engine.format_scale(half)
+        self.assertEqual(serialized, "1=40;1.5=43.5;2=47;2.5=51.5;3=56;3.5=59.5;4=63;4.5=66.5;5=70;5.5=73.5;6=77")
+        parsed = engine.parse_scale(serialized)
+        self.assertEqual(parsed, half)
+        # Custom measured value at 2.5 overrides linear interpolation.
+        custom = engine.parse_scale("1=40;2=47;2.5=52;3=56")
+        self.assertEqual(engine.scale_temperature(custom, 2.5), 52.0)
+        self.assertEqual(engine.scale_temperature(custom, 2.25), 49.5)
 
     def test_scale_allows_positions_above_the_old_verified_limit(self):
         scale = engine.resolve_scale("40;47;56;63;70;77", 6)
-        self.assertEqual(scale, (40, 47, 56, 63, 70, 77))
-        advice = self.check(dial=3, living=22.1, settings=engine.Settings(max_dial=len(scale), dial_step=1.0))
+        self.assertEqual(scale, ((1.0, 40.0), (2.0, 47.0), (3.0, 56.0), (4.0, 63.0), (5.0, 70.0), (6.0, 77.0)))
+        advice = self.check(dial=3, living=22.1, settings=engine.Settings(max_dial=engine.scale_max(scale), dial_step=1.0))
         self.assertEqual((advice.action, advice.recommended), ("raise", 4))
-        half = self.check(dial=3, living=22.1, settings=engine.Settings(max_dial=len(scale), dial_step=0.5))
+        half = self.check(dial=3, living=22.1, settings=engine.Settings(max_dial=engine.scale_max(scale), dial_step=0.5))
         self.assertEqual((half.action, half.recommended), ("raise", 3.5))
 
     def test_scale_accepts_missing_and_decimal_temperatures(self):
-        self.assertEqual(engine.parse_scale("40;-;56,5"), (40, None, 56.5))
-        self.assertEqual(engine.resolve_scale("", 4), (None,) * 4)
-        self.assertEqual(engine.resolve_scale("40;47;56", 2), (40, 47))
-        for invalid in ("47;40", "nan", "101", "40;40"):
+        self.assertEqual(engine.parse_scale("40;-;56,5"), ((1.0, 40.0), (2.0, None), (3.0, 56.5)))
+        self.assertEqual(engine.resolve_scale("", 4), ((1.0, None), (2.0, None), (3.0, None), (4.0, None)))
+        self.assertEqual(engine.resolve_scale("40;47;56", 2), ((1.0, 40.0), (2.0, 47.0)))
+        for invalid in ("47;40", "nan", "101", "40;40", "2=47;1=40", "0.5=35;1=40"):
             with self.assertRaises(ValueError):
                 engine.parse_scale(invalid)
 

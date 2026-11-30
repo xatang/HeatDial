@@ -43,7 +43,7 @@ async def async_register_heatdial_panel(hass: HomeAssistant, entry: "HeatDialEnt
         "tuning": asdict(coordinator.tuning),
         "tuning_defaults": asdict(Tuning()),
         "tuning_limits": TUNING_LIMITS,
-        "dial_scale": list(coordinator.scale),
+        "dial_scale": [[mark, temp] for mark, temp in coordinator.scale],
         "shadow_mode": coordinator.shadow,
         "uses_builtin_dial": coordinator.uses_builtin_dial,
         "configured_dial": coordinator.config.get(CONF_DIAL) or "",

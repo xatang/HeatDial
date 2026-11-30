@@ -88,9 +88,10 @@ export const styles = `
   .dial-bar:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); }
   .dial-marks { display: flex; flex-wrap: wrap; gap: 6px; }
   .dial-marks button {
-    flex: 1 1 38px; min-width: 38px; padding: 5px 8px; border-radius: 10px; font-size: 13px;
+    flex: 1 1 38px; min-width: 38px; padding: 5px 6px; border-radius: 10px; font-size: 13px;
     font-variant-numeric: tabular-nums; text-align: center; position: relative;
   }
+  .dial-marks button.sub-mark { opacity: .82; font-size: 12px; }
   .dial-marks button[data-active="true"] {
     background: var(--accent); color: var(--text-primary-color, #fff); border-color: transparent; font-weight: 700;
   }
@@ -193,6 +194,7 @@ export const styles = `
   .room-results button { text-align: start; overflow-wrap: anywhere; }
   table { width: 100%; border-collapse: collapse; margin: 12px 0; text-align: left; }
   th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  tr.sub-mark th { color: var(--muted); font-weight: 500; padding-left: 16px; }
   td input { max-width: 130px; }
   input[type="number"] { width: 100%; min-width: 0; }
   input[type="checkbox"] { accent-color: var(--accent); width: 17px; height: 17px; }

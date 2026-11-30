@@ -16,7 +16,7 @@ from .const import (
 )
 from .engine import (
     TUNING_LIMITS, Settings, Tuning, dial_step_value, number, parse_scale, read_tuning,
-    room_groups, room_weights,
+    room_groups, room_weights, scale_max,
 )
 
 _DEFAULTS = {**asdict(Settings()), **asdict(Tuning()), CONF_DIAL: "", CONF_SECONDARY: [], CONF_SHADOW: True}
@@ -121,7 +121,7 @@ def _normalize(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict, str | N
                 helper_max is not None
                 and helper_max.is_integer()
                 and 1 <= helper_max <= 24
-                and len(rows) > int(helper_max)
+                and scale_max(rows) > int(helper_max)
             ):
                 return normalized, "scale_exceeds_helper"
     return normalized, None

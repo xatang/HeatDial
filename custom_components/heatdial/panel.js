@@ -1,5 +1,5 @@
-import { styles } from "./panel-style.js?v=0.4.0";
-import { text } from "./panel-text.js?v=0.4.0";
+import { styles } from "./panel-style.js?v=0.4.1";
+import { text } from "./panel-text.js?v=0.4.1";
 
 const INTEGRATION = "/config/integrations/integration/heatdial";
 const OPTIONS = "config/config_entries/options/flow";
@@ -44,17 +44,58 @@ function toCelsius(value, unit) {
   return value;
 }
 
-function interpolateWater(scale, dial) {
-  if (dial == null || !Array.isArray(scale) || dial < 1 || dial > scale.length) return null;
-  const lowIndex = Math.floor(dial) - 1;
-  const frac = dial - Math.floor(dial);
-  if (Math.abs(frac) < 1e-6) return scale[lowIndex] ?? null;
-  const highIndex = lowIndex + 1;
-  if (highIndex >= scale.length) return null;
-  const low = scale[lowIndex];
-  const high = scale[highIndex];
-  if (low == null || high == null) return null;
-  return Math.round((low + (high - low) * frac) * 10) / 10;
+function normalizeScale(raw) {
+  if (!Array.isArray(raw) || !raw.length) return [[1, null]];
+  if (Array.isArray(raw[0])) {
+    return raw.map(([mark, temp]) => [Number(mark), temp == null ? null : Number(temp)])
+      .filter(([mark]) => Number.isFinite(mark))
+      .sort((a, b) => a[0] - b[0]);
+  }
+  return raw.map((temp, index) => [index + 1, temp == null ? null : Number(temp)]);
+}
+
+function scaleMaxMark(scale) {
+  const rows = normalizeScale(scale);
+  return Math.max(1, Math.round(rows.at(-1)?.[0] ?? 1));
+}
+
+function interpolateWater(rawScale, dial) {
+  const scale = normalizeScale(rawScale);
+  if (dial == null || !scale.length || dial < 1 || dial > scale.at(-1)[0] + 1e-6) return null;
+  for (const [mark, temp] of scale) {
+    if (Math.abs(mark - dial) < 1e-6) return temp;
+  }
+  for (let i = 0; i < scale.length - 1; i += 1) {
+    const [m1, t1] = scale[i];
+    const [m2, t2] = scale[i + 1];
+    if (m1 <= dial && dial <= m2) {
+      if (t1 == null || t2 == null || m2 === m1) return null;
+      return Math.round((t1 + (t2 - t1) * (dial - m1) / (m2 - m1)) * 10) / 10;
+    }
+  }
+  return null;
+}
+
+function resampleScale(rawScale, step, targetMax = null) {
+  const base = normalizeScale(rawScale);
+  const cleanStep = Math.max(0.1, Math.min(1, Number(step) || 0.5));
+  const maxMark = Math.max(1, Math.min(24, Math.round(targetMax ?? scaleMaxMark(base))));
+  const marks = [];
+  let cur = 1;
+  while (cur < maxMark - 1e-6) {
+    marks.push(Math.round(cur * 100) / 100);
+    cur = Math.round((cur + cleanStep) * 10000) / 10000;
+  }
+  marks.push(maxMark);
+  return marks.map((mark) => [mark, interpolateWater(base, mark)]);
+}
+
+function serializeScale(rows) {
+  const plainIntegers = rows.every(([mark], index) => Math.abs(mark - (index + 1)) < 1e-6);
+  return rows.map(([mark, temp]) => {
+    const t = temp == null ? "-" : String(temp);
+    return plainIntegers ? t : `${mark}=${t}`;
+  }).join(";");
 }
 
 class HeatDialPanel extends HTMLElement {
@@ -195,7 +236,7 @@ class HeatDialPanel extends HTMLElement {
     const rec = numeric(attrs.recommended_dial);
     const liveDial = numeric(this.#dialState?.state);
     const current = liveDial ?? numeric(attrs.current_dial);
-    const maxDial = config.settings.max_dial ?? config.dial_scale?.length ?? 6;
+    const maxDial = config.settings.max_dial ?? scaleMaxMark(config.dial_scale);
     const dialStep = config.settings.dial_step ?? 0.5;
     const action = rec != null && ["hold", "raise", "lower"].includes(state?.state) ? state.state : "wait";
     const headline = attrs.reason === "boiler_off" && action === "hold"
@@ -216,7 +257,10 @@ class HeatDialPanel extends HTMLElement {
     const showApply = canWrite && (action === "raise" || action === "lower") && rec != null && rec !== current;
 
     const marks = [];
-    if (maxDial <= 10) {
+    if (dialStep === 0.5 && maxDial <= 6) {
+      marks.push(0);
+      for (let m = 1; m <= maxDial; m = Math.round((m + 0.5) * 10) / 10) marks.push(m);
+    } else if (maxDial <= 10) {
       for (let m = 0; m <= maxDial; m += 1) marks.push(m);
     }
 
@@ -273,7 +317,7 @@ class HeatDialPanel extends HTMLElement {
           </div>
 
           ${marks.length && canWrite ? `<div class="dial-marks" role="group" aria-label="${escape(t.current)}">${marks.map((mark) =>
-            `<button type="button" data-dial-set="${mark}" data-active="${current != null && Math.abs(current - mark) < 1e-6}" data-recommended="${rec != null && Math.abs(rec - mark) < 1e-6}">${mark === 0 ? t.dialOffShort : mark}</button>`
+            `<button type="button" class="${Number.isInteger(mark) ? "" : "sub-mark"}" data-dial-set="${mark}" data-active="${current != null && Math.abs(current - mark) < 1e-6}" data-recommended="${rec != null && Math.abs(rec - mark) < 1e-6}">${mark === 0 ? t.dialOffShort : this.#num(mark)}</button>`
           ).join("")}</div>` : ""}
 
           <div class="dial-foot">
@@ -701,37 +745,49 @@ class HeatDialPanel extends HTMLElement {
     const form = page.querySelector("form");
     this.#editRooms(form, temperatures);
     const table = form.querySelector("#scale-rows");
-    const renderScale = (values) => {
-      table.innerHTML = values.map((value, index) => `<tr><th scope="row">${index + 1}</th>
-        <td><input type="number" name="scale_row" min="0.1" max="100" step="any"
-          aria-label="${t.water}, ${t.dialStep} ${index + 1}" value="${escape(value)}"></td></tr>`).join("");
-      form.querySelector('[data-scale="remove"]').disabled = values.length <= 1;
-      form.querySelector('[data-scale="add"]').disabled = values.length >= 24;
+    const stepInput = form.querySelector("#heatdial-dial_step");
+    let scaleRows = resampleScale(config.dial_scale, currentStep);
+    const readScaleRows = () => Array.from(table.querySelectorAll("input"), (input) => [
+      Number(input.dataset.mark), numeric(input.value),
+    ]);
+    const renderScale = (rows) => {
+      scaleRows = rows;
+      const topMark = scaleMaxMark(rows);
+      table.innerHTML = rows.map(([mark, value]) => `<tr class="${Number.isInteger(mark) ? "" : "sub-mark"}">
+        <th scope="row">${this.#num(mark)}</th>
+        <td><input type="number" name="scale_row" data-mark="${escape(mark)}" min="0.1" max="100" step="any"
+          aria-label="${t.water}, ${t.dialStep} ${this.#num(mark)}" value="${value == null ? "" : escape(value)}"></td>
+      </tr>`).join("");
+      form.querySelector('[data-scale="remove"]').disabled = topMark <= 1;
+      form.querySelector('[data-scale="add"]').disabled = topMark >= 24;
     };
-    renderScale(config.dial_scale ?? [null]);
+    renderScale(scaleRows);
     for (const button of form.querySelectorAll("[data-scale]")) {
       button.addEventListener("click", () => {
-        const values = Array.from(table.querySelectorAll("input"), (input) => input.value);
-        if (button.dataset.scale === "add") values.push(null);
-        else values.pop();
-        renderScale(values);
+        const currentRows = readScaleRows();
+        const step = numeric(stepInput.value) ?? 0.5;
+        const topMark = scaleMaxMark(currentRows);
+        const nextMax = button.dataset.scale === "add" ? Math.min(24, topMark + 1) : Math.max(1, topMark - 1);
+        renderScale(resampleScale(currentRows, step, nextMax));
       });
     }
-    const stepInput = form.querySelector("#heatdial-dial_step");
-    const syncPresets = () => {
+    const syncPresets = (recalc = false) => {
       const val = numeric(stepInput.value);
       for (const btn of form.querySelectorAll("[data-step-preset]")) {
         btn.setAttribute("aria-pressed", String(val != null && Math.abs(val - Number(btn.dataset.stepPreset)) < 1e-6));
+      }
+      if (recalc && val != null && val >= 0.1 && val <= 1) {
+        renderScale(resampleScale(readScaleRows(), val));
       }
     };
     for (const btn of form.querySelectorAll("[data-step-preset]")) {
       btn.addEventListener("click", () => {
         stepInput.value = btn.dataset.stepPreset;
-        syncPresets();
+        syncPresets(true);
       });
     }
-    stepInput.addEventListener("input", syncPresets);
-    stepInput.addEventListener("change", syncPresets);
+    stepInput.addEventListener("input", () => syncPresets(false));
+    stepInput.addEventListener("change", () => syncPresets(true));
 
     const resetBtn = form.querySelector("[data-reset-tuning]");
     if (resetBtn && config.tuning_defaults) {
@@ -868,7 +924,9 @@ class HeatDialPanel extends HTMLElement {
     const tuning = Object.fromEntries(Object.keys(config.tuning_limits ?? {}).map((key) => [
       key, numeric(formData.get(key)),
     ]));
-    const dialScale = formData.getAll("scale_row").map((value) => numeric(value));
+    const dialScale = Array.from(form.querySelectorAll('[name="scale_row"]'), (input) => [
+      Number(input.dataset.mark), numeric(input.value),
+    ]);
     const weights = Object.fromEntries(Array.from(form.querySelectorAll("[data-room]"), (input) => [
       input.dataset.room, numeric(input.value) ?? 0,
     ]));
@@ -880,7 +938,7 @@ class HeatDialPanel extends HTMLElement {
     const selectedWeather = String(formData.get("weather") ?? "").trim();
     const data = {
       ...values, ...tuning, shadow_mode: formData.has("shadow_mode"),
-      outdoor: formData.get("outdoor"), dial_scale: dialScale.map((value) => value ?? "-").join(";"),
+      outdoor: formData.get("outdoor"), dial_scale: serializeScale(dialScale),
       primary_rooms: primaryRooms,
       secondary_rooms: secondaryRooms,
       room_weights: JSON.stringify(weights),
@@ -904,7 +962,7 @@ class HeatDialPanel extends HTMLElement {
         dial: effectiveDial,
         dial_writable: usesBuiltin || /^(input_number|number)\./.test(effectiveDial),
         weather: selectedWeather || null,
-        settings: { ...values, max_dial: dialScale.length },
+        settings: { ...values, max_dial: scaleMaxMark(dialScale) },
         tuning, dial_scale: dialScale, room_weights: weights,
       };
       status.textContent = t.saved;

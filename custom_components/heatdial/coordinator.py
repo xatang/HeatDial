@@ -23,7 +23,7 @@ from .engine import (
     HOUR, HISTORY_SECONDS, MAX_GAP, MINUTE, Advice, Point, Reading, Settings, Weather,
     clean_dial, confirm_advice, continuous, decide, dial_position, forecast_horizon,
     number, read_tuning, recorded_readings, resolve_scale, room_deltas, room_groups,
-    room_weights, weather_signal,
+    room_weights, scale_max, weather_signal,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,7 +74,7 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
         self.settings = Settings(**{
             key: self.config[key]
             for key in Settings.__dataclass_fields__ if key in self.config and key != "max_dial"
-        }, max_dial=len(self.scale))
+        }, max_dial=scale_max(self.scale))
         self.weights = room_weights(
             self.config.get(CONF_ROOM_WEIGHTS, ""),
             self.config.get(CONF_PRIMARY, ()), self.config.get(CONF_SECONDARY, ()),
