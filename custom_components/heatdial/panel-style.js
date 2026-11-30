@@ -106,36 +106,78 @@ export const styles = `
   .mode span.pill-accent { border-color: color-mix(in srgb, var(--warning-color, var(--accent)) 60%, var(--line)); color: var(--warning-color, var(--accent)); font-weight: 600; }
   .mode span.pill-live { border-color: color-mix(in srgb, var(--success-color, var(--accent)) 60%, var(--line)); color: var(--success-color, var(--accent)); }
 
-  .weather { display: grid; gap: 12px; align-content: start; }
-  .weather-now { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
-  .weather-now strong { font-size: clamp(28px, 4vw, 38px); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
-  .weather-provider { font-size: 13px; color: var(--muted); padding: 4px 10px; border-radius: 8px; background: var(--surface-alt); }
+  .weather { display: flex; flex-direction: column; gap: 14px; }
+  .weather-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .weather-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+  .weather-badges span { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--muted); }
+  .weather-hero {
+    background: var(--surface-alt); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 16px; display: grid; gap: 10px;
+  }
+  .weather-now { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+  .weather-now strong { font-size: clamp(30px, 3.6vw, 40px); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.02em; line-height: 1.05; display: block; }
+  .weather-now .description { font-size: 13px; margin-top: 2px; }
+  .weather-compare {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+    border-top: 1px solid var(--line); padding-top: 10px; font-size: 13px; color: var(--muted);
+  }
+  .weather-compare b { color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
+  .weather-offset { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
   dl { margin: 0; }
   dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
-  .weather-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); gap: 10px 14px; }
-  .weather-facts > div { border-top: 1px solid var(--line); padding-top: 8px; }
-  .weather-facts dt { font-size: 12px; }
-  .weather-facts dd { font-size: 18px; margin-top: 2px; }
+  .weather-rows { display: grid; gap: 0; }
+  .weather-rows > div {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    padding: 10px 2px; border-bottom: 1px solid var(--line);
+  }
+  .weather-rows > div:last-child { border-bottom: 0; }
+  .weather-rows dt { font-size: 14px; color: var(--muted); }
+  .weather-rows dd { font-size: 16px; font-weight: 650; display: inline-flex; align-items: baseline; gap: 8px; text-align: end; }
+  .weather-delta { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); }
+  .weather-delta[data-tone="cool"] { color: var(--info-color, var(--accent)); background: color-mix(in srgb, var(--info-color, var(--accent)) 14%, transparent); }
+  .weather-delta[data-tone="warm"] { color: var(--success-color, var(--accent)); background: color-mix(in srgb, var(--success-color, var(--accent)) 14%, transparent); }
+  .weather-verdict {
+    margin-top: auto; padding: 10px 12px; border-radius: 12px; font-size: 13px; font-weight: 500;
+    background: var(--surface-alt); border: 1px solid var(--line); color: var(--muted);
+  }
+  .weather-verdict[data-tone="cool"] { color: var(--info-color, var(--accent)); border-color: color-mix(in srgb, var(--info-color, var(--accent)) 45%, var(--line)); }
+  .weather-verdict[data-tone="strong"] { color: var(--warning-color, var(--accent)); border-color: color-mix(in srgb, var(--warning-color, var(--accent)) 55%, var(--line)); }
+  .weather-verdict[data-tone="warm"] { color: var(--success-color, var(--accent)); border-color: color-mix(in srgb, var(--success-color, var(--accent)) 45%, var(--line)); }
 
   .rooms { grid-column: 1 / -1; }
   .room-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; margin-top: 2px; }
-  .room-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; margin-top: 14px; }
-  .room-card { --state-color: var(--success-color, var(--accent)); padding: 15px; }
+  .room-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr)); gap: 14px; margin-top: 14px; }
+  .room-card {
+    --state-color: var(--success-color, var(--accent));
+    padding: 16px; display: flex; flex-direction: column; gap: 14px;
+  }
   .room-card[data-comfort="cool"] { --state-color: var(--info-color, var(--accent)); }
   .room-card[data-comfort="warm"] { --state-color: var(--warning-color, var(--accent)); }
   .room-card[data-comfort="missing"] { --state-color: var(--muted); }
   .room-card[data-highlight="true"] { border-color: var(--state-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--state-color) 40%, transparent); }
-  .room-card-title { display: flex; align-items: start; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; }
-  .room-card-title h3 { margin: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
-  .room-card-title small { border: 1px solid var(--line); padding: 1px 7px; border-radius: 6px; white-space: nowrap; font-size: 11px; }
-  .room-reading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 8px 0 11px; }
-  .room-card .temperature { font-size: 28px; font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -.02em; }
-  .room-trend { font-size: 12px; font-variant-numeric: tabular-nums; padding: 2px 7px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); white-space: nowrap; }
+  .room-card-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .room-card-title h3 {
+    margin: 0; font-size: 15px; font-weight: 650;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .room-card-title small { border: 1px solid var(--line); padding: 2px 8px; border-radius: 999px; white-space: nowrap; font-size: 11px; flex-shrink: 0; }
+  .room-body { margin-top: auto; display: grid; gap: 10px; }
+  .room-reading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
+  .room-card .temperature { font-size: 29px; font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -.02em; line-height: 1.1; }
+  .room-trend { font-size: 12px; font-variant-numeric: tabular-nums; padding: 2px 8px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); white-space: nowrap; }
   .room-trend[data-dir="up"] { color: var(--warning-color, var(--accent)); }
   .room-trend[data-dir="down"] { color: var(--info-color, var(--accent)); }
-  .comfort-track { position: relative; height: 7px; border-radius: 8px; background: linear-gradient(90deg, var(--info-color, #3b9ad6), var(--success-color, #409862) var(--edge), var(--success-color, #409862) calc(100% - var(--edge)), var(--warning-color, #e6a15b)); }
-  .comfort-track i { position: absolute; inset-block: -3px; left: clamp(1px, var(--position), calc(100% - 1px)); width: 4px; border-radius: 3px; background: var(--primary-text-color); transform: translateX(-50%); outline: 1px solid var(--surface); }
-  .room-status { margin-top: 10px; font-size: 13px; color: var(--state-color); font-weight: 500; }
+  .comfort-track {
+    position: relative; height: 8px; border-radius: 999px;
+    background: linear-gradient(90deg, var(--info-color, #3b9ad6), var(--success-color, #409862) var(--edge), var(--success-color, #409862) calc(100% - var(--edge)), var(--warning-color, #e6a15b));
+  }
+  .comfort-track::before, .comfort-track::after {
+    content: ""; position: absolute; top: 0; bottom: 0; width: 1.5px; background: color-mix(in srgb, var(--surface) 70%, transparent);
+  }
+  .comfort-track::before { left: var(--edge); }
+  .comfort-track::after { right: var(--edge); }
+  .comfort-track i { position: absolute; inset-block: -3px; left: clamp(3px, var(--position), calc(100% - 3px)); width: 5px; border-radius: 999px; background: var(--primary-text-color); transform: translateX(-50%); outline: 1.5px solid var(--surface); }
+  .room-status { font-size: 13px; color: var(--state-color); font-weight: 500; line-height: 1.2; }
   .room-card[data-monitor="true"] { opacity: .88; }
   .room-card[data-monitor="true"] .comfort-track { opacity: .65; }
   .room-card[data-comfort="missing"] .comfort-track { background: var(--line); }

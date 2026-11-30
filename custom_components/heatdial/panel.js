@@ -1,5 +1,5 @@
-import { styles } from "./panel-style.js?v=0.4.1";
-import { text } from "./panel-text.js?v=0.4.1";
+import { styles } from "./panel-style.js?v=0.4.2";
+import { text } from "./panel-text.js?v=0.4.2";
 
 const INTEGRATION = "/config/integrations/integration/heatdial";
 const OPTIONS = "config/config_entries/options/flow";
@@ -159,10 +159,26 @@ class HeatDialPanel extends HTMLElement {
     return value == null ? "—" : `${this.#num(value, 1)} °C`;
   }
 
+  #tempFixed(value) {
+    if (value == null) return "—";
+    return `${new Intl.NumberFormat(this.#locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(value)} °C`;
+  }
+
   #name(id) {
     if (!id) return "—";
     const state = this.#hass.states[id];
     return state ? (this.#hass.formatEntityName?.(state) || state.attributes.friendly_name || id) : id;
+  }
+
+  #roomName(id) {
+    const raw = this.#name(id);
+    if (!raw || raw === "—") return raw;
+    let short = raw
+      .replace(/^(?:датчик\s+температуры|термометр|temperature\s+sensor)\s+/i, "")
+      .replace(/\s+(?:температура|temperature)$/i, "")
+      .trim();
+    if (!short) short = raw;
+    return short.charAt(0).toLocaleUpperCase(this.#locale) + short.slice(1);
   }
 
   #time(timestamp) {
@@ -171,10 +187,14 @@ class HeatDialPanel extends HTMLElement {
     }).format(timestamp);
   }
 
-  #isDay() {
-    const hour = Number(new Intl.DateTimeFormat("en-GB", {
+  #localHour() {
+    return Number(new Intl.DateTimeFormat("en-GB", {
       hour: "numeric", hourCycle: "h23", timeZone: this.#hass.config?.time_zone,
     }).format(new Date()));
+  }
+
+  #isDay() {
+    const hour = this.#localHour();
     const { day_start, day_end } = this.#config.settings;
     return day_start <= hour && hour < day_end;
   }
@@ -183,10 +203,11 @@ class HeatDialPanel extends HTMLElement {
     if (!this.isConnected || !this.#config || !this.#hass) return;
     const current = this.#state;
     const dialState = this.#dialState;
+    const weatherState = this.#config.weather ? this.#hass.states[this.#config.weather] : null;
     const roomStates = Object.keys(this.#config.room_weights).map((key) => this.#hass.states[key]);
-    const signature = [this.#locale, current, dialState, this.#config, this.#isDay(), ...roomStates];
+    const signature = [this.#locale, current, dialState, weatherState, this.#config, this.#isDay(), ...roomStates];
     const old = this.#signature;
-    const rebuild = !old || signature[0] !== old[0] || signature[3] !== old[3];
+    const rebuild = !old || signature[0] !== old[0] || signature[4] !== old[4];
     if (rebuild) this.#renderFrame();
     const editingDial = this.shadowRoot.activeElement?.matches?.("[data-dial-input]");
     if (rebuild || (this.#tab === "overview" && !editingDial && signature.some((value, index) => value !== old[index]))) {
@@ -245,7 +266,7 @@ class HeatDialPanel extends HTMLElement {
     const reason = t.reasons[attrs.reason];
     const reasonChange = attrs.reason_room_change_2h_c ?? attrs.reason_room_change_4h_c;
     const detail = attrs.reason_room
-      ? `${this.#name(attrs.reason_room)} · ${this.#temp(attrs.reason_room_temperature_c)}${
+      ? `${this.#roomName(attrs.reason_room)} · ${this.#tempFixed(attrs.reason_room_temperature_c)}${
         reasonChange != null ? ` (${reasonChange > 0 ? "+" : ""}${this.#temp(reasonChange)})` : ""
       }`
       : "";
@@ -269,11 +290,6 @@ class HeatDialPanel extends HTMLElement {
     const day = this.#isDay();
     const { day_min, day_max, night_min } = config.settings;
     const minimum = day ? day_min : night_min;
-    const facts = Object.entries({
-      trend: attrs.outdoor_change_4h_c,
-      low: attrs.forecast_sustained_low_c,
-      end: attrs.forecast_end_c,
-    });
     const settlingPill = attrs.settling_until
       ? `<span>${t.settlingUntil.replace("{time}", this.#time(new Date(attrs.settling_until)))}</span>`
       : "";
@@ -327,22 +343,7 @@ class HeatDialPanel extends HTMLElement {
         </div>
       </section>
 
-      <section class="block weather">
-        <h2>${t.outside}</h2>
-        <div class="weather-now">
-          <div>
-            <strong>${this.#temp(attrs.outdoor_temperature_c)}</strong>
-            <p class="description">${t.outdoor}</p>
-          </div>
-          ${attrs.weather_provider_temperature_c != null
-            ? `<span class="weather-provider">${t.providerNow}: <b>${this.#temp(attrs.weather_provider_temperature_c)}</b></span>`
-            : ""}
-        </div>
-        <dl class="weather-facts">${facts.filter(([, value]) => value != null).map(([key, value]) =>
-          `<div><dt>${t[key]}</dt><dd>${key === "trend" && value > 0 ? "+" : ""}${this.#temp(value)}</dd></div>`
-        ).join("")}</dl>
-        ${attrs.forecast_sustained_low_c == null ? `<p class="description">${t.noForecast}</p>` : ""}
-      </section>
+      ${this.#weatherCard(attrs)}
 
       <section class="rooms">
         <div class="room-heading">
@@ -356,6 +357,104 @@ class HeatDialPanel extends HTMLElement {
     </div>`;
 
     if (canWrite) this.#bindDialControls(page, maxDial);
+  }
+
+  #weatherCard(attrs) {
+    const t = this.#t;
+    const config = this.#config;
+    const tuning = config.tuning ?? {};
+    const weatherEntity = config.weather ? this.#hass.states[config.weather] : null;
+    const wAttrs = weatherEntity?.attributes ?? {};
+    const condCode = weatherEntity?.state;
+    const condLabel = condCode ? (t.conditions?.[condCode] ?? null) : null;
+    const hour = this.#localHour();
+    const { day_start, evening_from } = config.settings;
+    const isDayWindow = day_start <= hour && hour < evening_from;
+    const windowLabel = isDayWindow
+      ? t.windowHours.replace("{hours}", String(tuning.forecast_hours ?? 8))
+      : t.windowUntil.replace("{hour}", String(day_start).padStart(2, "0"));
+
+    const outdoor = numeric(attrs.outdoor_temperature_c);
+    const provider = numeric(attrs.weather_provider_temperature_c);
+    const trend4h = numeric(attrs.outdoor_change_4h_c);
+    const low = numeric(attrs.forecast_sustained_low_c);
+    const end = numeric(attrs.forecast_end_c);
+    const offset = outdoor != null && provider != null ? Math.round((outdoor - provider) * 10) / 10 : null;
+    const coolingLimit = tuning.outdoor_cooling_degrees ?? 2;
+    const strongLimit = tuning.strong_cooling_degrees ?? 6;
+
+    let trendBadge = "";
+    if (trend4h != null) {
+      const dir = trend4h >= 0.3 ? "up" : trend4h <= -0.3 ? "down" : "flat";
+      const arrow = dir === "up" ? "↗" : dir === "down" ? "↘" : "→";
+      const sign = trend4h > 0 ? "+" : "";
+      trendBadge = `<span class="room-trend" data-dir="${dir}">${arrow} ${sign}${this.#num(trend4h, 1)}° / ${t.trend4h}</span>`;
+    }
+
+    const deltaChip = (target) => {
+      if (outdoor == null || target == null) return "";
+      const diff = Math.round((target - outdoor) * 10) / 10;
+      if (Math.abs(diff) < 0.2) return "";
+      const tone = diff <= -coolingLimit ? "cool" : diff >= 1 ? "warm" : "flat";
+      return `<span class="weather-delta" data-tone="${tone}">${diff > 0 ? "+" : ""}${this.#num(diff, 1)}°</span>`;
+    };
+
+    const rows = [];
+    if (low != null) rows.push([t.low, `${this.#temp(low)}${deltaChip(low)}`]);
+    if (end != null) rows.push([t.end, `${this.#temp(end)}${deltaChip(end)}`]);
+    const wind = numeric(wAttrs.wind_speed);
+    if (wind != null) {
+      const unit = wAttrs.wind_speed_unit ?? "";
+      rows.push([t.wind, `${this.#num(wind, 1)}${unit ? ` ${escape(unit)}` : ""}`]);
+    }
+    const humidity = numeric(wAttrs.humidity);
+    if (humidity != null) rows.push([t.humidity, `${this.#num(humidity, 0)}%`]);
+
+    const drop = outdoor != null && low != null ? Math.round((outdoor - low) * 10) / 10 : null;
+    let verdictTone = "flat";
+    let verdictText = t.weatherStable;
+    if (low == null) {
+      verdictText = t.noForecast;
+    } else if (drop != null && drop >= strongLimit) {
+      verdictTone = "strong";
+      verdictText = t.weatherStrongCold.replace("{drop}", `−${this.#temp(drop)}`);
+    } else if ((drop != null && drop >= coolingLimit) || (trend4h != null && trend4h <= -coolingLimit)) {
+      verdictTone = "cool";
+      const worst = Math.max(drop ?? 0, trend4h != null ? -trend4h : 0);
+      verdictText = t.weatherCooling.replace("{drop}", `−${this.#temp(worst)}`);
+    } else if (trend4h != null && trend4h >= 1.5) {
+      verdictTone = "warm";
+      verdictText = t.weatherWarming.replace("{trend}", `+${this.#temp(trend4h)}`);
+    }
+
+    return `<section class="block weather">
+      <div class="weather-head">
+        <p class="label">${t.outside}</p>
+        <div class="weather-badges">
+          ${condLabel ? `<span>${escape(condLabel)}</span>` : ""}
+          <span>${escape(windowLabel)}</span>
+        </div>
+      </div>
+      <div class="weather-hero">
+        <div class="weather-now">
+          <div>
+            <strong>${this.#temp(outdoor)}</strong>
+            <p class="description">${t.outdoor}</p>
+          </div>
+          ${trendBadge}
+        </div>
+        ${provider != null ? `<div class="weather-compare">
+          <span>${t.providerNow}: <b>${this.#temp(provider)}</b></span>
+          ${offset != null && Math.abs(offset) >= 0.1
+            ? `<span class="weather-offset">${t.biasLabel}: ${offset > 0 ? "+" : ""}${this.#temp(offset)}</span>`
+            : ""}
+        </div>` : ""}
+      </div>
+      ${rows.length ? `<dl class="weather-rows">${rows.map(([label, value]) =>
+        `<div><dt>${escape(label)}</dt><dd>${value}</dd></div>`
+      ).join("")}</dl>` : ""}
+      <div class="weather-verdict" data-tone="${verdictTone}">${escape(verdictText)}</div>
+    </section>`;
   }
 
   #bindDialControls(page, maxDial) {
@@ -436,18 +535,26 @@ class HeatDialPanel extends HTMLElement {
       const dir = delta >= 0.15 ? "up" : delta <= -0.15 ? "down" : "flat";
       const arrow = dir === "up" ? "↗" : dir === "down" ? "↘" : "→";
       const sign = delta > 0 ? "+" : "";
-      trendHtml = `<span class="room-trend" data-dir="${dir}" title="${escape(t.trend2h)}">${arrow} ${sign}${this.#num(delta, 1)}° / ${t.trend2h}</span>`;
+      const formatted = new Intl.NumberFormat(this.#locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(delta);
+      trendHtml = `<span class="room-trend" data-dir="${dir}" title="${escape(t.trend2h)}">${arrow} ${sign}${formatted}° / ${t.trend2h}</span>`;
     }
+    const fullName = this.#name(id);
+    const shortName = this.#roomName(id);
     return `<article class="block room-card" data-comfort="${status}" data-monitor="${weight === 0}" data-highlight="${highlight}">
-      <div class="room-card-title"><h3>${escape(this.#name(id))}</h3><small>${weightLabel}</small></div>
-      <div class="room-reading">
-        <div class="temperature">${this.#temp(value)}</div>
-        ${trendHtml}
+      <div class="room-card-title">
+        <h3 title="${escape(fullName)}">${escape(shortName)}</h3>
+        <small>${weightLabel}</small>
       </div>
-      <div class="comfort-track" style="--edge:${edge}%;--position:${position}%" aria-hidden="true">
-        ${value === null ? "" : "<i></i>"}
+      <div class="room-body">
+        <div class="room-reading">
+          <div class="temperature">${this.#tempFixed(value)}</div>
+          ${trendHtml}
+        </div>
+        <div class="comfort-track" style="--edge:${edge}%;--position:${position}%" aria-hidden="true">
+          ${value === null ? "" : "<i></i>"}
+        </div>
+        <p class="room-status">${quality}</p>
       </div>
-      <p class="room-status">${quality}</p>
     </article>`;
   }
 
