@@ -1,5 +1,5 @@
-import { styles } from "./panel-style.js?v=0.4.2";
-import { text } from "./panel-text.js?v=0.4.2";
+import { styles } from "./panel-style.js?v=0.4.3";
+import { text } from "./panel-text.js?v=0.4.3";
 
 const INTEGRATION = "/config/integrations/integration/heatdial";
 const OPTIONS = "config/config_entries/options/flow";
@@ -17,7 +17,7 @@ const TUNING_GROUPS = {
   ],
   tuningAiring: ["airing_drop_degrees", "airing_peer_degrees", "airing_minutes"],
   tuningWeather: [
-    "forecast_hours", "forecast_bias_hours", "forecast_low_hours", "outdoor_cooling_degrees",
+    "forecast_hours", "forecast_low_hours", "outdoor_cooling_degrees",
     "strong_cooling_degrees", "evening_room_drop_degrees", "rebound_degrees",
   ],
   tuningTiming: ["confirmation_minutes", "settling_minutes", "dropout_hold_minutes"],
@@ -187,10 +187,18 @@ class HeatDialPanel extends HTMLElement {
     }).format(timestamp);
   }
 
+  #localTime() {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      hour: "numeric", minute: "numeric", hourCycle: "h23", timeZone: this.#hass.config?.time_zone,
+    }).formatToParts(new Date());
+    return {
+      hour: Number(parts.find((p) => p.type === "hour")?.value ?? 0),
+      minute: Number(parts.find((p) => p.type === "minute")?.value ?? 0),
+    };
+  }
+
   #localHour() {
-    return Number(new Intl.DateTimeFormat("en-GB", {
-      hour: "numeric", hourCycle: "h23", timeZone: this.#hass.config?.time_zone,
-    }).format(new Date()));
+    return this.#localTime().hour;
   }
 
   #isDay() {
@@ -367,11 +375,12 @@ class HeatDialPanel extends HTMLElement {
     const wAttrs = weatherEntity?.attributes ?? {};
     const condCode = weatherEntity?.state;
     const condLabel = condCode ? (t.conditions?.[condCode] ?? null) : null;
-    const hour = this.#localHour();
-    const { day_start, evening_from } = config.settings;
-    const isDayWindow = day_start <= hour && hour < evening_from;
+    const { hour, minute } = this.#localTime();
+    const { day_start, evening_from, day_end } = config.settings;
+    const fHours = tuning.forecast_hours ?? 8;
+    const isDayWindow = day_start <= hour && hour < evening_from && (hour * 60 + minute + fHours * 60 < day_end * 60);
     const windowLabel = isDayWindow
-      ? t.windowHours.replace("{hours}", String(tuning.forecast_hours ?? 8))
+      ? t.windowHours.replace("{hours}", String(fHours))
       : t.windowUntil.replace("{hour}", String(day_start).padStart(2, "0"));
 
     const outdoor = numeric(attrs.outdoor_temperature_c);

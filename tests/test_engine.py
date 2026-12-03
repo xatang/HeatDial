@@ -76,13 +76,14 @@ class HeatDialTests(unittest.TestCase):
         )
         self.assertEqual(immediate, advice)
         now = datetime(2026, 11, 24, 15, 0, tzinfo=LOCAL)
-        tuning = engine.Tuning(forecast_hours=4, forecast_bias_hours=0, forecast_low_hours=1)
+        tuning = engine.Tuning(forecast_hours=4, forecast_low_hours=1)
         horizon = engine.forecast_horizon(now, engine.Settings(), tuning)
         self.assertEqual(horizon - now.timestamp(), 4 * 3600)
         history = [engine.Reading(now.timestamp(), 2, 2, {})]
         forecast = [engine.Point(now.timestamp() + 3600, 5)]
         weather = engine.weather_signal(history, forecast, 8, horizon, tuning)
-        self.assertEqual(weather.low, 5)
+        self.assertEqual(weather.low, -1)
+        self.assertEqual(weather.drop, 3)
         self.assertEqual(weather.provider, 8)
 
     def test_higher_weight_responds_to_cooling_sooner(self):
@@ -267,10 +268,47 @@ class HeatDialTests(unittest.TestCase):
         history = [engine.Reading(0, 2, 1.2, {})]
         forecast = [engine.Point(hour * 3600, 3.0) for hour in (1, 2, 3, 4)]
         weather = engine.weather_signal(history, forecast, 4.2, 4 * 3600)
-        self.assertAlmostEqual(weather.low, 0.75)
-        self.assertAlmostEqual(weather.end, 1.5)
+        self.assertAlmostEqual(weather.low, 0.0)
+        self.assertAlmostEqual(weather.end, 0.0)
+        self.assertAlmostEqual(weather.drop, 1.2)
+        self.assertFalse(weather.rebounds(0.5))
         self.assertEqual(weather.provider, 4.2)
         self.assertIsNone(engine.weather_signal(history, forecast[2:], 4.2, 14400).low)
+
+    def test_constant_sensor_offset_does_not_create_fake_rebound_or_hide_cooling(self):
+        # Provider is +2.05 °C warmer than local sensor (-2.25 vs -0.20).
+        now = datetime(2026, 12, 3, 16, 0, tzinfo=LOCAL)
+        ts = now.timestamp()
+        history = [engine.Reading(ts, 2.5, -2.25, {})]
+        # Flat/slightly cooler provider forecast must not look like warming.
+        flat = [engine.Point(ts + h * 3600, -0.5) for h in range(1, 10)]
+        steady = engine.weather_signal(history, flat, -0.2, ts + 8 * 3600)
+        self.assertAlmostEqual(steady.end, -2.55)
+        self.assertAlmostEqual(steady.drop, 0.3)
+        self.assertFalse(steady.rebounds(0.5))
+        # A 2.5 °C cooling in provider forecast must remain a 2.5 °C drop and block reduction.
+        cooling = [engine.Point(ts + h * 3600, -0.2 - min(2.5, h * 0.5)) for h in range(1, 10)]
+        cold_weather = engine.weather_signal(history, cooling, -0.2, ts + 8 * 3600)
+        self.assertAlmostEqual(cold_weather.drop, 2.5)
+        advice = self.check(
+            hour=16, dial=2.5, living=25.2, bedroom=25.1, upstairs=23.5,
+            weather=cold_weather, settings=engine.Settings(dial_step=0.5),
+        )
+        self.assertEqual(advice.action, "hold")
+
+    def test_afternoon_horizon_extends_through_morning_when_it_reaches_night(self):
+        settings = engine.Settings(day_start=8, day_end=22, evening_from=20)
+        tuning = engine.Tuning(forecast_hours=8)
+        # 10:00 + 8h = 18:00 < 22:00 -> stays daytime 8h horizon.
+        morning = datetime(2026, 12, 3, 10, 0, tzinfo=LOCAL)
+        self.assertEqual(engine.forecast_horizon(morning, settings, tuning) - morning.timestamp(), 8 * 3600)
+        # 16:00 + 8h = 00:00 >= 22:00 -> extends to 08:00 next morning (16h).
+        afternoon = datetime(2026, 12, 3, 16, 0, tzinfo=LOCAL)
+        expected_morning = datetime(2026, 12, 4, 8, 0, tzinfo=LOCAL).timestamp()
+        self.assertEqual(engine.forecast_horizon(afternoon, settings, tuning), expected_morning)
+        # day_end == 24 does not crash.
+        late_settings = engine.Settings(day_start=8, day_end=24, evening_from=20)
+        self.assertEqual(engine.forecast_horizon(afternoon, late_settings, tuning), expected_morning)
 
     def test_room_deltas_tracks_2h_changes(self):
         now = datetime(2026, 11, 24, 15, 0, tzinfo=LOCAL).timestamp()

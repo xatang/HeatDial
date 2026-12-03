@@ -26,7 +26,6 @@ class Tuning:
     airing_peer_degrees: float = 0.45
     airing_minutes: int = 45
     forecast_hours: int = 8
-    forecast_bias_hours: float = 8.0
     forecast_low_hours: int = 3
     outdoor_cooling_degrees: float = 2.0
     strong_cooling_degrees: float = 6.0
@@ -50,7 +49,6 @@ TUNING_LIMITS = {
     "airing_peer_degrees": (0.05, 5, 0.05),
     "airing_minutes": (0, 180, 5),
     "forecast_hours": (2, 24, 1),
-    "forecast_bias_hours": (0, 24, 0.5),
     "forecast_low_hours": (1, 12, 1),
     "outdoor_cooling_degrees": (0.1, 12, 0.1),
     "strong_cooling_degrees": (0.1, 30, 0.1),
@@ -462,12 +460,18 @@ def room_deltas(history: Sequence[Reading], entity_ids: Sequence[str]) -> dict[s
 
 
 def forecast_horizon(now: datetime, settings: Settings, tuning: Tuning = Tuning()) -> float:
-    """Pick the morning deadline in the evening and a daytime forecast horizon."""
-    if settings.day_start <= now.hour < settings.evening_from:
-        return now.timestamp() + tuning.forecast_hours * HOUR
+    """Use daytime horizon while it ends before night, then extend through morning."""
     morning = now.replace(hour=settings.day_start, minute=0, second=0, microsecond=0)
     if now.hour >= settings.day_start:
         morning += timedelta(days=1)
+    if settings.day_start <= now.hour < settings.evening_from:
+        daytime_end = now.timestamp() + tuning.forecast_hours * HOUR
+        if settings.day_end == 24:
+            night_start = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+        else:
+            night_start = now.replace(hour=settings.day_end, minute=0, second=0, microsecond=0).timestamp()
+        if daytime_end < night_start:
+            return daytime_end
     return morning.timestamp()
 
 
@@ -475,7 +479,7 @@ def weather_signal(
     history: Sequence[Reading], forecast: Sequence[Point], provider_now: float | None,
     horizon: float, tuning: Tuning = Tuning(),
 ) -> Weather:
-    """Correct forecast bias near the present and smooth single-hour lows."""
+    """Anchor forecast deltas to the outdoor sensor and smooth single-hour lows."""
     current = history[-1]
     outdoor = current.outdoor
     if outdoor is None:
@@ -490,10 +494,7 @@ def weather_signal(
     for point in points:
         if adjusted and point.time - adjusted[-1].time > 90 * MINUTE:
             break
-        age = point.time - current.time
-        bias_span = tuning.forecast_bias_hours * HOUR
-        correction = offset * max(0, 1 - age / bias_span) if bias_span else 0
-        adjusted.append(Point(point.time, point.temperature + correction))
+        adjusted.append(Point(point.time, point.temperature + offset))
     window = tuning.forecast_low_hours
     if len(adjusted) < window:
         return Weather(outdoor, change, provider=provider_now)
