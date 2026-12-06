@@ -310,6 +310,53 @@ class HeatDialTests(unittest.TestCase):
         late_settings = engine.Settings(day_start=8, day_end=24, evening_from=20)
         self.assertEqual(engine.forecast_horizon(afternoon, late_settings, tuning), expected_morning)
 
+    def test_warming_outside_requires_sustained_overnight_warmth(self):
+        # Morning diurnal rise (+2.3 °C over 4h to -2.7 °C), daytime 8h low is -3.7 °C,
+        # but overnight drops back to -5.0 °C -> must NOT lower.
+        now = datetime(2026, 12, 5, 11, 30, tzinfo=LOCAL)
+        ts = now.timestamp()
+        settings = engine.Settings(dial_step=0.5)
+        tuning = engine.Tuning(forecast_hours=8)
+        horizon = engine.forecast_horizon(now, settings, tuning)
+        overnight = engine.morning_horizon(now, settings)
+        history = [
+            engine.Reading(ts - m * 60, 2.5, -5.0 + max(0, 240 - m) / 240 * 2.3, {})
+            for m in range(270, -1, -5)
+        ]
+        # 21 hourly points until 08:00 next morning: mild daytime (-3.7), cold night (-5.0).
+        forecast = [
+            engine.Point(ts + h * 3600, -1.7 - (1.0 if h <= 8 else 2.3))
+            for h in range(1, 22)
+        ]
+        weather = engine.weather_signal(history, forecast, -1.7, horizon, tuning, overnight)
+        self.assertAlmostEqual(weather.recent_change, 2.3)
+        self.assertAlmostEqual(weather.low, -3.7)
+        self.assertAlmostEqual(weather.overnight_low, -5.0)
+        blocked = self.check(
+            hour=11, dial=2.5, living=24.5, bedroom=24.4, upstairs=24.2,
+            weather=weather, settings=settings,
+        )
+        self.assertEqual(blocked.action, "hold")
+
+        # Short forecast that does not cover overnight -> overnight_low is None -> must NOT lower.
+        short_weather = engine.weather_signal(history, forecast[:9], -1.7, horizon, tuning, overnight)
+        self.assertIsNone(short_weather.overnight_low)
+        no_overnight = self.check(
+            hour=11, dial=2.5, living=24.5, bedroom=24.4, upstairs=24.2,
+            weather=short_weather, settings=settings,
+        )
+        self.assertEqual(no_overnight.action, "hold")
+
+        # Genuine warm front: stays within 0.5 °C of current outdoor through next morning -> lowers.
+        warm_forecast = [engine.Point(ts + h * 3600, -1.7 + (0.2 if h <= 10 else -0.3)) for h in range(1, 22)]
+        warm_weather = engine.weather_signal(history, warm_forecast, -1.7, horizon, tuning, overnight)
+        self.assertAlmostEqual(warm_weather.overnight_low, -3.0)
+        allowed = self.check(
+            hour=11, dial=2.5, living=24.5, bedroom=24.4, upstairs=24.2,
+            weather=warm_weather, settings=settings,
+        )
+        self.assertEqual((allowed.action, allowed.reason, allowed.recommended), ("lower", "warming_outside", 2.0))
+
     def test_room_deltas_tracks_2h_changes(self):
         now = datetime(2026, 11, 24, 15, 0, tzinfo=LOCAL).timestamp()
         history = [

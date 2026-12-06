@@ -95,6 +95,7 @@ class HeatDialSensor(CoordinatorEntity[HeatDialCoordinator], SensorEntity):
             ("outdoor_change_4h_c", weather.recent_change),
             ("forecast_sustained_low_c", weather.low),
             ("forecast_end_c", weather.end),
+            ("forecast_overnight_low_c", weather.overnight_low),
         ):
             if value is not None:
                 result[key] = round(value, 2)

@@ -1,5 +1,5 @@
-import { styles } from "./panel-style.js?v=0.4.3";
-import { text } from "./panel-text.js?v=0.4.3";
+import { styles } from "./panel-style.js?v=0.4.4";
+import { text } from "./panel-text.js?v=0.4.4";
 
 const INTEGRATION = "/config/integrations/integration/heatdial";
 const OPTIONS = "config/config_entries/options/flow";

@@ -22,8 +22,8 @@ from .const import (
 from .engine import (
     HOUR, HISTORY_SECONDS, MAX_GAP, MINUTE, Advice, Point, Reading, Settings, Weather,
     clean_dial, confirm_advice, continuous, decide, dial_position, forecast_horizon,
-    number, read_tuning, recorded_readings, resolve_scale, room_deltas, room_groups,
-    room_weights, scale_max, weather_signal,
+    morning_horizon, number, read_tuning, recorded_readings, resolve_scale, room_deltas,
+    room_groups, room_weights, scale_max, weather_signal,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -374,7 +374,8 @@ class HeatDialCoordinator(DataUpdateCoordinator[Snapshot]):
             self._pending = None
         forecast, provider_now = await self._async_forecast(utc)
         horizon = forecast_horizon(now, self.settings, self.tuning)
-        weather = weather_signal(history, forecast, provider_now, horizon, self.tuning)
+        overnight = morning_horizon(now, self.settings)
+        weather = weather_signal(history, forecast, provider_now, horizon, self.tuning, overnight)
         advice = decide(
             self.settings, now, history, self.primary, self.secondary, weather,
             self._last_dial_change, self.weights, self.tuning,

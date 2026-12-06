@@ -96,6 +96,7 @@ class Weather:
     low: float | None = None
     end: float | None = None
     provider: float | None = None
+    overnight_low: float | None = None
 
     @property
     def drop(self) -> float | None:
@@ -459,11 +460,16 @@ def room_deltas(history: Sequence[Reading], entity_ids: Sequence[str]) -> dict[s
     return result
 
 
-def forecast_horizon(now: datetime, settings: Settings, tuning: Tuning = Tuning()) -> float:
-    """Use daytime horizon while it ends before night, then extend through morning."""
+def morning_horizon(now: datetime, settings: Settings) -> float:
+    """Return the timestamp of the next morning (day_start)."""
     morning = now.replace(hour=settings.day_start, minute=0, second=0, microsecond=0)
     if now.hour >= settings.day_start:
         morning += timedelta(days=1)
+    return morning.timestamp()
+
+
+def forecast_horizon(now: datetime, settings: Settings, tuning: Tuning = Tuning()) -> float:
+    """Use daytime horizon while it ends before night, then extend through morning."""
     if settings.day_start <= now.hour < settings.evening_from:
         daytime_end = now.timestamp() + tuning.forecast_hours * HOUR
         if settings.day_end == 24:
@@ -472,12 +478,12 @@ def forecast_horizon(now: datetime, settings: Settings, tuning: Tuning = Tuning(
             night_start = now.replace(hour=settings.day_end, minute=0, second=0, microsecond=0).timestamp()
         if daytime_end < night_start:
             return daytime_end
-    return morning.timestamp()
+    return morning_horizon(now, settings)
 
 
 def weather_signal(
     history: Sequence[Reading], forecast: Sequence[Point], provider_now: float | None,
-    horizon: float, tuning: Tuning = Tuning(),
+    horizon: float, tuning: Tuning = Tuning(), overnight_horizon: float | None = None,
 ) -> Weather:
     """Anchor forecast deltas to the outdoor sensor and smooth single-hour lows."""
     current = history[-1]
@@ -486,7 +492,8 @@ def weather_signal(
         return Weather(provider=provider_now)
     reference = _reference(history, 4 * HOUR, lambda sample: sample.outdoor)
     change = None if reference is None else outdoor - reference
-    points = [point for point in forecast if current.time <= point.time <= horizon]
+    max_horizon = max(horizon, overnight_horizon) if overnight_horizon is not None else horizon
+    points = [point for point in forecast if current.time <= point.time <= max_horizon]
     if not points or points[0].time > current.time + 90 * MINUTE:
         return Weather(outdoor, change, provider=provider_now)
     offset = outdoor - (points[0].temperature if provider_now is None else provider_now)
@@ -496,14 +503,25 @@ def weather_signal(
             break
         adjusted.append(Point(point.time, point.temperature + offset))
     window = tuning.forecast_low_hours
-    if len(adjusted) < window:
+
+    def sustained_low(series: Sequence[Point]) -> float | None:
+        if len(series) < window:
+            return None
+        return min(
+            sum(point.temperature for point in series[i:i + window]) / window
+            for i in range(len(series) - window + 1)
+        )
+
+    in_horizon = [point for point in adjusted if point.time <= horizon]
+    low = sustained_low(in_horizon)
+    if low is None:
         return Weather(outdoor, change, provider=provider_now)
-    low = min(
-        sum(point.temperature for point in adjusted[i:i + window]) / window
-        for i in range(len(adjusted) - window + 1)
-    )
-    end = adjusted[-1].temperature if horizon - adjusted[-1].time <= 90 * MINUTE else None
-    return Weather(outdoor, change, low, end, provider_now)
+    end = in_horizon[-1].temperature if horizon - in_horizon[-1].time <= 90 * MINUTE else None
+    overnight_low = None
+    if overnight_horizon is not None and adjusted and overnight_horizon - adjusted[-1].time <= 90 * MINUTE:
+        overnight_points = in_horizon if overnight_horizon <= horizon else adjusted
+        overnight_low = sustained_low(overnight_points)
+    return Weather(outdoor, change, low, end, provider_now, overnight_low)
 
 
 def decide(
@@ -631,7 +649,12 @@ def decide(
                 return advice("lower", "room_hot", warmest)
             buffers = {**floors, **{key: settings.day_min + 1.0 for key in primary_ids}}
             warming = weather.recent_change is not None and weather.recent_change >= 1.5
-            if warming and weather.low is not None and coldest.delta is not None and coldest.delta >= -0.1:
+            overnight_stays_warm = (
+                weather.overnight_low is not None
+                and weather.outdoor is not None
+                and weather.outdoor - weather.overnight_low <= 0.5
+            )
+            if warming and overnight_stays_warm and coldest.delta is not None and coldest.delta >= -0.1:
                 if _held(
                     history, 2 * HOUR,
                     lambda item: all(item.rooms.get(key, -100) >= floor for key, floor in buffers.items()),
