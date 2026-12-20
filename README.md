@@ -1,5 +1,8 @@
 # HeatDial
 
+[![CI](https://github.com/xatang/HeatDial/actions/workflows/ci.yml/badge.svg)](https://github.com/xatang/HeatDial/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xatang/HeatDial)](https://github.com/xatang/HeatDial/releases/latest)
+
 [Русский](README.ru.md)
 
 HeatDial recommends when to adjust a manually operated boiler. It tracks room temperatures, outdoor weather, and your recorded boiler dial position (including intermediate values such as `2.5` and `0` for pilot/off), then suggests holding, raising, or lowering the dial.
@@ -44,6 +47,21 @@ You can also add these entities to any dashboard:
 
 To send phone notifications, use the **Event received** trigger for `event.heatdial_adjustment` and add your mobile app notification action. The event data includes `event_type`, `from_dial`, `to_dial`, `reason`, `room`, and when available `from_water_c`, `to_water_c`, `room_temperature_c`, `outdoor_temperature_c`, and `forecast_sustained_low_c`. Disable Shadow mode to enable event delivery.
 
-## Development
+## Development & Releases
 
-Run the policy regression tests with `python -B -m unittest discover -s tests -v`. They run without Home Assistant.
+Run all unit, manifest, translation, JS syntax, and packaging checks (zero external dependencies; runs without Home Assistant):
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
+Build a local release archive and `SHA256SUMS.txt` into `dist/`:
+
+```bash
+python -B scripts/pack.py
+```
+
+To cut a release:
+1. Update `version` in `custom_components/heatdial/manifest.json` and the `?v=` asset query strings in `custom_components/heatdial/panel.js` via a Pull Request to `main`.
+2. After CI passes and the PR is merged, push a matching tag `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+3. GitHub Actions verifies the tag against `manifest.json`, runs all tests, packs `heatdial-vX.Y.Z.zip` + `SHA256SUMS.txt`, and publishes a GitHub Release automatically.

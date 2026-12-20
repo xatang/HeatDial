@@ -3,3 +3,10 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+dist/
+build/
+*.zip
+SHA256SUMS.txt
+.DS_Store
+Thumbs.db
+

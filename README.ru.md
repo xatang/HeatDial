@@ -1,5 +1,8 @@
 # HeatDial
 
+[![CI](https://github.com/xatang/HeatDial/actions/workflows/ci.yml/badge.svg)](https://github.com/xatang/HeatDial/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xatang/HeatDial)](https://github.com/xatang/HeatDial/releases/latest)
+
 [English](README.md)
 
 HeatDial подсказывает, когда стоит повернуть ручку ручного котла. Он читает температуры комнат, улицу, прогноз и положение ручки (включая промежуточные значения вроде `2,5` и `0` — запальник), затем советует оставить текущее положение, прибавить или убавить.
@@ -42,6 +45,21 @@ HeatDial подсказывает, когда стоит повернуть ру
 
 Для уведомлений на телефоне добавьте триггер **Получено событие** для `event.heatdial_adjustment` и действие мобильного приложения. В данных события передаются `event_type`, `from_dial`, `to_dial`, `reason`, `room`, а также `from_water_c`, `to_water_c`, `room_temperature_c`, `outdoor_temperature_c` и `forecast_sustained_low_c`. Чтобы события начали поступать, выключите режим наблюдения.
 
-## Разработка
+## Разработка и релизы
 
-Проверки логики выполняются командой `python -B -m unittest discover -s tests -v` и работают без запущенного Home Assistant.
+Запуск всех unit-тестов и проверок (манифесты, переводы, синтаксис Python/JS, сборка архива; без внешних зависимостей и без запущенного Home Assistant):
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
+Локальная сборка архива и `SHA256SUMS.txt` в папку `dist/`:
+
+```bash
+python -B scripts/pack.py
+```
+
+Как выпустить релиз:
+1. Обновите `version` в `custom_components/heatdial/manifest.json` и параметры `?v=` в `custom_components/heatdial/panel.js` через Pull Request в `main`.
+2. После прохождения CI и мержа PR создайте и отправьте совпадающий тег `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+3. GitHub Actions сверит тег с `manifest.json`, прогонит тесты, соберёт `heatdial-vX.Y.Z.zip` + `SHA256SUMS.txt` и автоматически опубликует GitHub Release.
