@@ -41,7 +41,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: heatdial-package
           path: dist/*
